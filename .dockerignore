@@ -15,3 +15,5 @@
 !frontend_team/team.js
 !sop/
 !sop/sop_steps.yaml
+!server_archive_sync.py
+!scripts/collect_live.py

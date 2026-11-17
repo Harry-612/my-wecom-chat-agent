@@ -11,6 +11,8 @@ import re
 import sqlite3
 import sys
 import time
+import tempfile
+from contextlib import closing
 from pathlib import Path
 from typing import Any
 
@@ -29,7 +31,7 @@ TEXT_TYPES = {"text", "ChatRecordText"}
 
 def db() -> sqlite3.Connection:
     DB_PATH.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(DB_PATH)
+    conn = sqlite3.connect(DB_PATH, timeout=20)
     conn.executescript(
         """
         CREATE TABLE IF NOT EXISTS messages (
@@ -50,6 +52,11 @@ def db() -> sqlite3.Connection:
             file_path TEXT, byte_size INTEGER, error TEXT,
             PRIMARY KEY(parent_msgid, path, sdk_file_id)
         );
+        CREATE TABLE IF NOT EXISTS media_retry (
+            parent_msgid TEXT NOT NULL, path TEXT NOT NULL, sdk_file_id TEXT NOT NULL,
+            attempts INTEGER NOT NULL, next_attempt INTEGER NOT NULL,
+            PRIMARY KEY(parent_msgid, path, sdk_file_id)
+        );
         CREATE TABLE IF NOT EXISTS sync_state (key TEXT PRIMARY KEY, value TEXT NOT NULL);
         """
     )
@@ -61,8 +68,13 @@ def state(conn: sqlite3.Connection, key: str, default: str = "0") -> str:
     return str(row[0]) if row else default
 
 
-def set_state(conn: sqlite3.Connection, key: str, value: object) -> None:
-    conn.execute("INSERT OR REPLACE INTO sync_state(key,value) VALUES(?,?)", (key, str(value)))
+def advance_cursor(conn: sqlite3.Connection, seq: int) -> None:
+    conn.execute(
+        """INSERT INTO sync_state(key, value) VALUES ('last_seq', ?)
+           ON CONFLICT(key) DO UPDATE SET value=excluded.value
+           WHERE CAST(excluded.value AS INTEGER) > CAST(sync_state.value AS INTEGER)""",
+        (str(seq),),
+    )
 
 
 def decrypt_key(private: RSA.RsaKey, encrypted: str) -> str:
@@ -140,13 +152,76 @@ def find_media(node: object, path: str = "", out: list[dict[str, Any]] | None = 
     return out
 
 
-def main() -> int:
-    cfg = json.loads(CFG_PATH.read_text(encoding="utf-8"))['wecom_archive']
-    key_path = CFG_PATH.parent / cfg['private_key_path']
-    private = RSA.import_key(key_path.read_bytes())
-    client = WeWorkFinance(cfg['corpid'], cfg['secret'], default_timeout=10)
-    conn = db()
-    start_seq = int(sys.argv[1]) if len(sys.argv) > 1 else int(state(conn, 'last_seq', '0'))
+def download_media(client, sdk_id: str, target: Path, expected_size=None) -> int:
+    # An interrupted download must never be visible to readers as a finished file.
+    ext = ".part"
+    with tempfile.NamedTemporaryFile(dir=target.parent, suffix=ext, delete=False) as output:
+        temporary = Path(output.name)
+    try:
+        with temporary.open("wb") as output:
+            cursor = None
+            while True:
+                part = client.get_media_data(sdk_fileid=sdk_id, index_buf=cursor, timeout=30)
+                output.write(part.data)
+                if part.is_finish:
+                    break
+                if not part.outindexbuf or part.outindexbuf == cursor:
+                    raise ValueError("media pagination did not advance")
+                cursor = part.outindexbuf
+        size = temporary.stat().st_size
+        if expected_size and size != int(expected_size):
+            raise ValueError("media size mismatch")
+        temporary.replace(target)
+        return size
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def retry_media(conn, client) -> int:
+    jobs = conn.execute(
+        """SELECT r.parent_msgid,r.path,r.sdk_file_id,r.attempts,m.file_path
+           FROM media_retry r JOIN media_files m USING(parent_msgid,path,sdk_file_id)
+           WHERE r.next_attempt <= ? ORDER BY r.next_attempt LIMIT 12""", (int(time.time()),)
+    ).fetchall()
+    recovered = 0
+    for parent, path, sdk_id, attempts, raw_target in jobs:
+        target = Path(raw_target)
+        if target.parent.resolve() != MEDIA_DIR.resolve():
+            raise ValueError("invalid media retry target")
+        try:
+            size = download_media(client, sdk_id, target)
+        except Exception:
+            delay = min(6 * 3600, 60 * 2 ** min(attempts, 8))
+            conn.execute("UPDATE media_retry SET attempts=attempts+1, next_attempt=? "
+                         "WHERE parent_msgid=? AND path=? AND sdk_file_id=?",
+                         (int(time.time()) + delay, parent, path, sdk_id))
+        else:
+            conn.execute("UPDATE media_files SET byte_size=?, error=NULL "
+                         "WHERE parent_msgid=? AND path=? AND sdk_file_id=?", (size, parent, path, sdk_id))
+            conn.execute("DELETE FROM media_retry WHERE parent_msgid=? AND path=? AND sdk_file_id=?",
+                         (parent, path, sdk_id))
+            conn.execute("""INSERT INTO sync_state(key,value) VALUES('media_revision','1')
+                         ON CONFLICT(key) DO UPDATE SET value=CAST(value AS INTEGER)+1""")
+            recovered += 1
+        conn.commit()
+    return recovered
+
+
+def media_accounted_for(conn, identity, target):
+    row = conn.execute(
+        """SELECT m.byte_size, m.error, r.attempts FROM media_files m
+           LEFT JOIN media_retry r USING(parent_msgid,path,sdk_file_id)
+           WHERE m.parent_msgid=? AND m.path=? AND m.sdk_file_id=?""", identity,
+    ).fetchone()
+    if row is None:
+        return False
+    size, error, retry_attempts = row
+    if retry_attempts is not None:
+        return True
+    return not error and size is not None and target.is_file() and target.stat().st_size == size
+
+
+def collect(conn, client, private, start_seq: int) -> dict:
     seq = start_seq
     fetched = inserted = nested_count = media_count = 0
     MEDIA_DIR.mkdir(parents=True, exist_ok=True)
@@ -177,33 +252,63 @@ def main() -> int:
             # 整轮白跑（2026-11-02 实际发生，采集下了近 10 分钟媒体）。
             conn.commit()
             for index, media in enumerate(find_media(message)):
-                ext = Path(media['file_name']).suffix or ('.jpg' if media['media_type'] == 'image' else '.bin')
+                ext = Path(media['file_name']).suffix.lower()
+                if not re.fullmatch(r"\.[a-z0-9]{1,12}", ext):
+                    ext = '.jpg' if media['media_type'] == 'image' else '.bin'
                 target = MEDIA_DIR / f"{item.seq}_{safe_name(msgid)}_{index}{ext}"
-                error = None
-                size = None
+                identity = (msgid, media['path'], media['sdk_file_id'])
+                if media_accounted_for(conn, identity, target):
+                    continue
+                error = size = None
                 try:
-                    index_buf = None
-                    with target.open('wb') as fh:
-                        while True:
-                            part = client.get_media_data(sdk_fileid=media['sdk_file_id'], index_buf=index_buf, timeout=30)
-                            fh.write(part.data)
-                            if part.is_finish:
-                                break
-                            index_buf = part.outindexbuf
-                    size = target.stat().st_size
+                    size = download_media(client, media["sdk_file_id"], target)
                     media_count += 1
                 except Exception as exc:
-                    error = str(exc)
-                conn.execute("INSERT OR REPLACE INTO media_files VALUES (?,?,?,?,?,?,?,?,?)", (msgid, int(item.seq), media['path'], media['media_type'], media['sdk_file_id'], media['file_name'], str(target), size, error))
-            set_state(conn, 'last_seq', seq)
+                    # A concurrent replay may have finished this file while our request failed.
+                    conn.execute("BEGIN IMMEDIATE")
+                    if media_accounted_for(conn, identity, target):
+                        conn.commit()
+                        continue
+                    error = type(exc).__name__
+                    conn.execute("INSERT OR IGNORE INTO media_retry VALUES (?,?,?,?,?)",
+                                 (msgid, media['path'], media['sdk_file_id'], 1, int(time.time()) + 60))
+                else:
+                    conn.execute("DELETE FROM media_retry WHERE parent_msgid=? AND path=? AND sdk_file_id=?", identity)
+                conn.execute("INSERT OR REPLACE INTO media_files VALUES (?,?,?,?,?,?,?,?,?)",
+                             (msgid, int(item.seq), media['path'], media['media_type'], media['sdk_file_id'],
+                              media['file_name'], str(target), size, error))
+                conn.commit()
+            advance_cursor(conn, seq)
             conn.commit()
         if len(items) < 1000:
             break
-    report = {'start_seq': start_seq, 'last_seq': seq, 'fetched': fetched, 'inserted': inserted, 'nested_records': nested_count, 'media_downloaded': media_count, 'db': str(DB_PATH), 'media_dir': str(MEDIA_DIR)}
+    media_count += retry_media(conn, client)
+    report = {'start_seq': start_seq, 'last_seq': int(state(conn, 'last_seq')), 'fetched': fetched, 'inserted': inserted, 'nested_records': nested_count, 'media_downloaded': media_count, 'db': str(DB_PATH), 'media_dir': str(MEDIA_DIR)}
+    return report
+
+
+def collect_once(start_seq=None):
+    cfg = json.loads(CFG_PATH.read_text(encoding="utf-8-sig"))["wecom_archive"]
+    private = RSA.import_key((CFG_PATH.parent / cfg["private_key_path"]).read_bytes())
+    if not private.has_private():
+        raise ValueError("RSA private key required")
+    client = WeWorkFinance(cfg["corpid"], cfg["secret"], default_timeout=10)
+    try:
+        with closing(db()) as conn:
+            seq = int(state(conn, "last_seq", "0")) if start_seq is None else int(start_seq)
+            conn.execute("INSERT OR IGNORE INTO sync_state VALUES(?,?)", ("live_start_seq",str(seq)))
+            conn.commit()
+            return collect(conn, client, private, seq)
+    finally:
+        # pyweworkfinance 1.1.0 exposes only this idempotent native handle release.
+        client._destroy()
+
+
+def main() -> int:
+    report = collect_once(sys.argv[1] if len(sys.argv) > 1 else None)
     REPORT_PATH.parent.mkdir(parents=True, exist_ok=True)
     REPORT_PATH.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding='utf-8')
     print(json.dumps(report, ensure_ascii=False))
-    conn.close()
     return 0
 
 

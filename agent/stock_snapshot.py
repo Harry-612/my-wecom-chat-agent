@@ -132,6 +132,9 @@ def find_zero_stock(archive_db: Path, team_db: Path, reports_dir: Path) -> dict[
 
 def import_zero_stock(store: Store, archive_db: Path, reports_dir: Path) -> dict[str, list[str]]:
     matched = find_zero_stock(archive_db, store.db_path, reports_dir)
+    registered = {}
     for batch, skus in matched.items():
-        store.register_zero_stock(batch, skus)
-    return matched
+        review=store.register_zero_stock(batch, skus)
+        included=sorted(set(skus) & set(review.get("skus",[])))
+        if included:registered[batch]=included
+    return registered

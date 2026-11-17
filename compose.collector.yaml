@@ -1,0 +1,32 @@
+# The archive receiver has its own outbound network. It exposes no ports.
+services:
+  collector:
+    build:
+      context: .
+      target: collector
+    image: ${WECOM_COLLECTOR_IMAGE:-my-wecom-chat-agent-collector}
+    entrypoint: ["python", "-B", "-m", "scripts.collect_live"]
+    command: []
+    user: "65532:65532"
+    working_dir: /app
+    restart: unless-stopped
+    networks: [wecom-receiver]
+    environment:
+      AGENT_HOME: /state
+      WEWORK_CREDENTIALS: /run/archive/credentials.json
+      WECOM_ALLOW_SEND: "0"
+    volumes:
+      - "./server_archive_sync.py:/app/server_archive_sync.py:ro"
+      - "./scripts/collect_live.py:/app/scripts/collect_live.py:ro"
+      - "./agent/local_paths.py:/app/agent/local_paths.py:ro"
+      - "${DS_LOCAL_STATE:?Specify DS_LOCAL_STATE}/collector/credentials.json:/run/archive/credentials.json:ro"
+      - "${DS_LOCAL_STATE}/collector/private.pem:/run/archive/private.pem:ro"
+      - "${DS_LOCAL_STATE}/data:/state/data"
+      - "${DS_LOCAL_STATE}/media:/state/media"
+      - "${DS_LOCAL_STATE}/reports:/state/reports"
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+networks:
+  wecom-receiver: {}

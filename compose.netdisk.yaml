@@ -1,0 +1,14 @@
+# Optional separate deployment override. The default local installation never
+# mounts NAS storage and cannot upload, even if its API is called directly.
+services:
+  team:
+    environment:
+      NETDISK_MOUNT: /delivery
+      NETDISK_DESTINATION_ID: ${DS_NETDISK_ID:?Set a stable identifier for this authorized destination}
+      NETDISK_WRITE_ENABLED: ${DS_NETDISK_WRITE_ENABLED:-0}
+    volumes:
+      - type: bind
+        source: ${DS_NETDISK_PATH:?Set an existing authorized directory}
+        target: /delivery
+        bind:
+          create_host_path: false

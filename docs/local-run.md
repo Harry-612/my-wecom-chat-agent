@@ -50,6 +50,26 @@ docker compose -f compose.yaml -f compose.cached-local.yaml ps
 
 这条路径利用本机现有镜像里的 Python 和依赖，仓库覆盖容器的 `/app`，并强制使用本地模式入口。旧镜像仅供本机使用。要在其他机器分发镜像，请从仓库的 Dockerfile 正常构建。停止本机服务可运行 `docker compose down`。默认的项目名为 `my-wecom-chat-agent-local`，与旧容器分开。
 
-## 将来恢复新服务器采集
+## 网盘的只读检查
 
-恢复前需要确定固定公网出口及企微可信 IP、会话存档的密钥与权限、SQLite 及附件备份、团队访问方式。再单独部署采集服务，核对断点与重复拉取，并保留外发关闭。本地快照服务与线上迁移是两个独立环境。凭据、真实消息和附件通过独立的备份或密钥管理渠道传递。
+在保存着原始加密网盘凭据的 Windows 主机，用仓库根目录作工作目录。以下 PowerShell 命令读取原配置，对共享及目标目录请求既有目录句柄，用权限位检查能否新增文件和子目录。它不会创建目录、写探针或传送附件。如果目标尚未建立，诊断会分别给出该事实和最近现存父目录的权限。
+
+```powershell
+py -3.13 -m scripts.check_netdisk --legacy-root D:/ds --output D:/ds/my-wecom-chat-agent-local/config/netdisk-check.json
+```
+
+结果仅含核验时间、是否可连接、授权范围与错误代码。各批次的上传预览显示这份本机检查结果。容器默认不挂载网盘，`NETDISK_WRITE_ENABLED=0`，确认接口将拒绝任何上传。持有父目录的新增权限并不验证剩余空间、目标文件兼容性或端到端传输。
+
+将来若另行授权在指定目录真实写入，先在宿主机挂好目录并确认 Docker 可以访问，再按单独的 `compose.netdisk.yaml` 配置目的地标识和挂载路径；只有显式启用其写开关才可在页面逐批确认。服务使用预览清单生成回执，遇到内容不同的同名文件保留原件，逐文件读回 SHA-256 后才把批次标为已上传。
+
+## 在本机持续接收企业微信存档
+
+先按上面的步骤启动工作台，再运行以下 PowerShell 命令。将路径替换为已授权的会话内容存档配置。脚本读取其中的 `wecom_archive` 和对应 RSA 私钥，把接收专用配置放在仓库外的数据目录。原文件保持原位。
+
+```powershell
+.\scripts\start-collector.ps1 -CredentialFile "D:\private\config\credentials.local.json"
+```
+
+采集器沿用本机存档的 `last_seq` 断点。成功后每分钟再拉一次，拉取失败后每三分钟重试。企微会话存档需要允许实际的出口 IP，接收容器只调用会话读取、解密和附件下载接口。工作台与采集器通过本机存档交接，已读群消息和文件按可确认的批次归属参与追问、开发模板和汇报。
+
+在工作台查看接收状态，或打开私有目录的 `reports/collector-status.json` 查看上次结果。状态为 `connected` 且 `fetched=0` 表示上次请求成功且没有新消息。状态为 `error` 或回执超时时，追问和汇报使用本机已归档的资料。需要停止接收时，从仓库目录运行 `docker compose -f compose.yaml -f compose.collector.yaml stop collector`，并先把 `DS_LOCAL_STATE` 设置为该私有目录。

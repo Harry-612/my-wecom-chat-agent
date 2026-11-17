@@ -20,6 +20,7 @@ services:
       AGENT_HOME: /state
       AGENT_MEDIA_DIR: /state/media
       WECOM_ALLOW_SEND: "0"
+      NETDISK_WRITE_ENABLED: "0"
       AGENT_SKIP_NETDISK: "1"
       AGENT_NO_AI_EVIDENCE: "1"
       TEAM_ADMIN_USER: ${TEAM_ADMIN_USER:-admin}

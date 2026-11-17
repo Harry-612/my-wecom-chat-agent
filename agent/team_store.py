@@ -11,7 +11,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import difflib
 import hashlib
 import json
@@ -189,6 +188,25 @@ CREATE TABLE IF NOT EXISTS batch_intake (
     confirmed_by TEXT NOT NULL DEFAULT '',
     confirmed_at TEXT NOT NULL,
     note TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS batch_supplier_bindings (
+    batch_id TEXT COLLATE NOCASE PRIMARY KEY,
+    roomid TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS batch_developer_roster_selections (
+    batch_id TEXT COLLATE NOCASE PRIMARY KEY,
+    fingerprint TEXT NOT NULL,
+    source_sha256 TEXT NOT NULL,
+    source_seq INTEGER NOT NULL,
+    sku_set_sha256 TEXT NOT NULL,
+    note TEXT NOT NULL DEFAULT '',
+    selected_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS batch_developer_roster_memberships (
+    batch_id TEXT COLLATE NOCASE NOT NULL,
+    fingerprint TEXT NOT NULL,
+    sku_sha256 TEXT NOT NULL,
+    PRIMARY KEY(batch_id,fingerprint,sku_sha256)
 );
 
 -- 模板草稿：todo_id=0 表示某批次/目标群的合并模板
@@ -1088,6 +1106,13 @@ class Store:
         with self._conn() as conn:
             conn.execute("BEGIN IMMEDIATE")
             row = conn.execute("SELECT * FROM zero_stock_reviews WHERE batch_id=?", (batch_id,)).fetchone()
+            selection = conn.execute("SELECT fingerprint FROM batch_developer_roster_selections WHERE batch_id=?", (batch_id,)).fetchone()
+            if selection:
+                fingerprint=selection["fingerprint"]
+                allowed={r[0] for r in conn.execute("SELECT sku_sha256 FROM batch_developer_roster_memberships WHERE batch_id=? AND fingerprint=?",(batch_id,fingerprint))}
+                skus=[s for s in skus if self._roster_member_hash(fingerprint,s) in allowed]
+                if not skus:
+                    return self._zero_stock_record(row) if row else {}
             merged = sorted(set(skus) | (set(json.loads(row["skus_json"])) if row else set()))
             if row and row["decision"] == "has_plan" and set(skus) - set(json.loads(row["skus_json"])):
                 # The recorded plan covered the previous SKU set only.
@@ -1523,14 +1548,60 @@ class Store:
             row = conn.execute("SELECT * FROM batch_intake WHERE batch_id=?", (str(batch_id),)).fetchone()
         return dict(row) if row else None
 
+    def developer_roster_selection(self, batch_id: str) -> dict[str, Any]:
+        with self._conn() as conn:
+            row = conn.execute("SELECT * FROM batch_developer_roster_selections WHERE batch_id=? COLLATE NOCASE",(batch_id,)).fetchone()
+        return dict(row) if row else {}
+
+    @staticmethod
+    def _roster_member_hash(fingerprint: str, sku: str) -> str:
+        value=fingerprint+"\n"+str(sku).strip().casefold()
+        return hashlib.sha256(value.encode("utf-8")).hexdigest()
+
+    def save_developer_roster_selection(self, batch_id: str, candidate: dict[str, Any], note: str) -> None:
+        bid=str(batch_id or "").strip().upper()
+        # The caller validates a fresh candidate against the local development archive.
+        with self._conn() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if not conn.execute("SELECT batch_id FROM batch_registry WHERE batch_id=? COLLATE NOCASE UNION SELECT batch_id FROM batch_intake WHERE batch_id=? COLLATE NOCASE",(bid,bid)).fetchone():
+                raise ValueError("没有此批次的登记记录")
+            conn.execute("""INSERT INTO batch_developer_roster_selections
+                (batch_id,fingerprint,source_sha256,source_seq,sku_set_sha256,note,selected_at)
+                VALUES(?,?,?,?,?,?,strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+                ON CONFLICT(batch_id) DO UPDATE SET fingerprint=excluded.fingerprint,
+                source_sha256=excluded.source_sha256,source_seq=excluded.source_seq,
+                sku_set_sha256=excluded.sku_set_sha256,note=excluded.note,selected_at=excluded.selected_at""",
+                (bid,candidate["fingerprint"],candidate["source_sha256"],candidate["source_seq"],candidate["sku_set_sha256"],str(note or "")[:500]))
+            fingerprint=candidate["fingerprint"]
+            conn.execute("DELETE FROM batch_developer_roster_memberships WHERE batch_id=?",(bid,))
+            conn.executemany("INSERT INTO batch_developer_roster_memberships(batch_id,fingerprint,sku_sha256) VALUES(?,?,?)",
+                             [(bid,fingerprint,self._roster_member_hash(fingerprint,sku)) for sku in candidate["skus"]])
+
     def bind_batch_group(self, batch_id: str, roomid: str) -> int:
-        bid = str(batch_id or "").strip()
+        bid = str(batch_id or "").strip().upper()
         rid = str(roomid or "").strip()
         if not bid or not rid:
-            return 0
+            raise ValueError("需要批次编号和供应商群")
         with self._conn() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            batch = conn.execute("SELECT supplier_code FROM batch_registry WHERE batch_id=? COLLATE NOCASE", (bid,)).fetchone()
+            intake = conn.execute("SELECT supplier_code FROM batch_intake WHERE batch_id=? COLLATE NOCASE", (bid,)).fetchone()
+            if not batch and not intake:
+                raise ValueError("找不到该批次，不能绑定供应商群")
+            group = conn.execute("SELECT supplier_code,group_name FROM supplier_groups WHERE roomid=?", (rid,)).fetchone()
+            if not group or any(word in (group["group_name"] or "") for word in ("资料整理","运营部","内部群","产品信息通知")):
+                raise ValueError("请选择已登记的供应商群")
+            codes = {str(row["supplier_code"]).strip().upper() for row in (intake,batch) if row and row["supplier_code"]}
+            if len(codes)>1:
+                raise ValueError("批次登记与入口确认中的供应商编号不一致")
+            code = next(iter(codes),"")
+            group_code = str(group["supplier_code"] or "").strip().upper()
+            if code and group_code and code != group_code:
+                raise ValueError("供应商群编号与批次不一致")
+            conn.execute("INSERT INTO batch_supplier_bindings(batch_id,roomid) VALUES(?,?) "
+                         "ON CONFLICT(batch_id) DO UPDATE SET roomid=excluded.roomid",(bid, rid))
             cur = conn.execute(
-                "UPDATE todos SET roomid=? WHERE batch_id=? AND status='open'",
+                "UPDATE todos SET roomid=? WHERE batch_id=? COLLATE NOCASE AND status='open'",
                 (rid, bid),
             )
             return int(cur.rowcount)

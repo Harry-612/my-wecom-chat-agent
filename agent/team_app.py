@@ -345,6 +345,9 @@ class TeamHandler(BaseHTTPRequestHandler):
 
     def _stock_gate(self, batch_id: str) -> bool:
         """Return True after rejecting downstream work on a zero-stock batch."""
+        if batch_id and getattr(self, 'settings', None) is not None:
+            from .live_archive import refresh_stock_gate
+            refresh_stock_gate(self.settings, self.store, batch_id)
         if not batch_id or not self.store.zero_stock_blocked(batch_id):
             return False
         self._send_json({"ok": False, "error": "该批次零库存，需运营确认有补货计划后才能整理。"}, 409)
@@ -396,145 +399,20 @@ class TeamHandler(BaseHTTPRequestHandler):
             if item["supplier_question"]:
                 item["supplier_text"] = item["note"] if item.get("template_custom") and role != "developer" else question
 
-    def _supplier_bundle(self, batch_id: str, rows: list[dict[str, Any]], use_ai: bool = False) -> dict[str, Any]:
-        questions = [row for row in rows if row.get("supplier_question")]
-        lines = list(dict.fromkeys(str(row["supplier_text"]) for row in questions))
-        custom = self.store.get_template_draft(0, batch_id, "supplier_group")
-        summary = str((custom or {}).get("content") or "")
-        if not summary:
-            # 没自定义：按本批次实际缺口从标准话术库筛条目。
-            # 不能整个 10 条全塞——已经解决的问题会被重复追问（2026-11-12 用户指出）。
-            # 只取 role=data 的未完成待办（收款/合作是开发的活，不该问供应商）。
-            gap_titles = [
-                str(row.get("title") or "")
-                for row in rows
-                if row.get("status") == "open" and str(row.get("role") or "") != "developer"
-            ]
-            # 追问模版统一由模型综合生成（资料解析 + 群聊原话 + 缺口），
-            # 不再「有待办缺口就只吐一条话术库」——那样看不到资料与群聊的结论
-            # （2026-11-16 用户：整理完的资料、供应商说无尺寸图，追问里都没体现）。
-            _model_summary = ""
-            _llm0 = None
-            try:
-                from .llm_proxy import ProxyClient as _PC0
-
-                _llm0 = _PC0.from_settings(self.settings)
-            except Exception:
-                _llm0 = None
-            # 先读持久化缓存（todos 轮询也用它，不调模型）
-            try:
-                _cached_sum = str((self.store.get_ask_cache(batch_id) or {}).get("summary") or "")
-            except Exception:
-                _cached_sum = ""
-            if _cached_sum:
-                _model_summary = _cached_sum
-            elif _llm0 is not None and use_ai:
-                try:
-                    from .report_draft import get_supplier_ask_persisted, _report_note_samples
-
-                    _sk0: list[str] = []
-                    for _row0 in rows:
-                        for _s0 in re.split(r"[,，、\s]+", str(_row0.get("sku") or "")):
-                            if _s0 and _s0 not in _sk0:
-                                _sk0.append(_s0)
-                    _fa0: list[dict[str, Any]] = []
-                    _code0 = ""
-                    try:
-                        import sqlite3 as _sq0
-
-                        _c0 = _sq0.connect(str(self.settings.db_path.parent / "team.db"), timeout=10)
-                        _c0.row_factory = _sq0.Row
-                        _b0 = _c0.execute(
-                            "SELECT file_audit, supplier_code FROM batch_registry WHERE batch_id = ?",
-                            (batch_id,),
-                        ).fetchone()
-                        _c0.close()
-                        if _b0:
-                            _fa0 = _json.loads(str(_b0["file_audit"] or "[]"))
-                            _code0 = str(_b0["supplier_code"] or "")
-                    except Exception:
-                        _fa0 = []
-                    _model_summary, _ = get_supplier_ask_persisted(
-                        self.settings.db_path, batch_id, _code0, _sk0, _fa0,
-                        _report_note_samples(self.settings.db_path), _llm0, self.store,
-                    )
-                except Exception as _exc_ask:
-                    print("[ask] 追问生成失败:", type(_exc_ask).__name__, str(_exc_ask)[:160], flush=True)
-                    _model_summary = ""
-            summary = _model_summary or build_supplier_ask(gap_titles)
-            if not summary:
-                # 没有待办缺口 ≠ 资料已齐备（2026-11-13 用户指出：刚被 @ 声明的批次
-                # 还没解析，什么缺口都算不出来，却显示「已齐备」——流程错误）。
-                # 正确流程：AI 整理原始资料 + 看群聊供应商原话 → 生成相对应的追问；
-                # 已提供合格的不问，已承诺的记录跟进，缺的才问。
-                # 只有走过完成流程的批次才允许说「已齐备」。
-                import json as _json
-
-                _status = ""
-                _code = ""
-                _fa: list[dict[str, Any]] = []
-                try:
-                    import sqlite3 as _sq
-
-                    _cc = _sq.connect(str(self.settings.db_path.parent / "team.db"), timeout=10)
-                    _cc.row_factory = _sq.Row
-                    _brow = _cc.execute(
-                        "SELECT status, file_audit, supplier_code FROM batch_registry WHERE batch_id = ?",
-                        (batch_id,),
-                    ).fetchone()
-                    _cc.close()
-                    if _brow:
-                        _status = str(_brow["status"] or "active")
-                        _code = str(_brow["supplier_code"] or "")
-                        _fa = _json.loads(str(_brow["file_audit"] or "[]"))
-                except Exception:
-                    _fa = []
-                if _status in ("ready_for_upload", "uploaded", "audited"):
-                    summary = "本批次资料已齐，无需向供应商追问。如仍需补充，点「修改全部追问」自行填写。"
-                else:
-                    # 持久化增量：source_hash（归属文件集合+最新消息）没变 → 直接用库里的结果；
-                    # 变了才调模型重新生成并写回。全量只在第一次跑，后面全走增量。
-                    _llm = None
-                    if use_ai:
-                        try:
-                            from .llm_proxy import ProxyClient as _PC
-
-                            _llm = _PC.from_settings(self.settings)
-                        except Exception:
-                            _llm = None
-                    if _llm is not None:
-                        try:
-                            from .report_draft import get_supplier_ask_persisted, _report_note_samples
-
-                            _skus = []
-                            for row in rows:
-                                for _s in re.split(r"[,，、\s]+", str(row.get("sku") or "")):
-                                    if _s and _s not in _skus:
-                                        _skus.append(_s)
-                            summary, _from_cache = get_supplier_ask_persisted(
-                                self.settings.db_path, batch_id, _code,
-                                _skus, _fa, _report_note_samples(self.settings.db_path), _llm,
-                                self.store,
-                            )
-                        except Exception:
-                            summary = ""
-                    else:
-                        summary = ""
-                    if not summary:
-                        # AI 不可用或没解析出内容：给标准开场追问，不说「已齐备」
-                        summary = build_supplier_ask([]) or (
-                            "请提供：① 产品尺寸/重量（in/LB）② 1:1 白底图与尺寸图 ③ 价格（DDP/一件代发）"
-                            "④ 库存数量 ⑤ 包装是否含中文 ⑥ UPS/FedEx 能否指定"
-                        )
+    def _supplier_bundle(self, batch_id: str, rows: list[dict[str, Any]]) -> dict[str, Any]:
+        from .batch_evidence import build_batch_evidence
+        try:
+            evidence = build_batch_evidence(self.settings, self.store, batch_id)
+        except ValueError:
+            evidence = {"question_text": "", "questions": []}
         return {
             "batch_id": batch_id,
-            "roomid": next((r["roomid"] for r in questions + rows if r.get("roomid")), ""),
-            "summary": summary, "custom_draft": bool(custom),
-            "todo_ids": [row["id"] for row in questions],
-            "items": [{"id": row["id"], "title": row["title"], "role": row["role"],
-                       "skus": [s for s in re.split(r"[,，、\s]+", str(row.get("sku") or "")) if s],
-                       "draft": row["supplier_text"], "custom": bool(row.get("template_custom") and row["role"] != "developer")}
-                      for row in questions],
+            "roomid": next((r["roomid"] for r in rows if r.get("roomid")), ""),
+            "summary": evidence["question_text"], "custom_draft": False,
+            "todo_ids": [],
+            "items": [{"title": item.get("label") or item["key"], "draft": item["question"],
+                       "id": None, "role": "data", "skus": [], "custom": False}
+                      for item in evidence["questions"]],
         }
 
     def _inner_get(self) -> None:  # noqa: N802
@@ -561,6 +439,47 @@ class TeamHandler(BaseHTTPRequestHandler):
         if path == "/api/client_version":
             # 不要求登录：登录页也要靠它判断要不要自动重载。只返回内容指纹，无敏感信息。
             self._send_json({"ok": True, "version": asset_version(self.frontend)})
+            return
+
+        if path in {"/api/batch/evidence", "/api/report/finish",
+                    "/api/netdisk/upload/preview", "/api/netdisk/upload/receipt"}:
+            if not self._require():
+                return
+            query = urllib.parse.parse_qs(parsed.query)
+            batch_id = (query.get("batch_id") or [""])[0].strip()
+            if not batch_id or len(batch_id) > 128:
+                self._send_json({"ok": False, "error": "请指定有效的批次编号"}, 400)
+                return
+            if path in {"/api/batch/evidence", "/api/report/finish"}:
+                from .batch_evidence import build_batch_evidence
+                try:
+                    evidence = build_batch_evidence(self.settings, self.store, batch_id)
+                except (KeyError, ValueError):
+                    self._send_json({"ok": False, "error": "找不到这个批次"}, 404)
+                    return
+                if path == "/api/report/finish":
+                    self._send_json({"ok": True, "batch_id": batch_id, "text": evidence["finish_report"],
+                                     "issues": evidence.get("limitations", []), "images": [],
+                                     "fingerprint": evidence["fingerprint"]})
+                else:
+                    self._send_json({"ok": True, **evidence})
+                return
+            from .netdisk_delivery import Delivery, DeliveryError
+            try:
+                delivery = Delivery(self.settings, self.store)
+                if path.endswith("/preview"):
+                    self._send_json(delivery.preview(batch_id))
+                else:
+                    self._send_json({"ok": True, "receipt": delivery.latest(batch_id)})
+            except DeliveryError as exc:
+                self._send_json({"ok": False, "error": str(exc)}, exc.status)
+            return
+
+        if path == "/api/collector/status":
+            if not self._require():
+                return
+            from .live_archive import collector_status
+            self._send_json({"ok": True, **collector_status(self.settings)})
             return
 
         if path == "/api/me":
@@ -605,7 +524,10 @@ class TeamHandler(BaseHTTPRequestHandler):
             for row in all_open:
                 if row["supplier_question"] and row.get("batch_id"):
                     by_batch.setdefault(row["batch_id"], []).append(row)
-            bundles = {bid: self._supplier_bundle(bid, group) for bid, group in by_batch.items()}
+            include_summaries = (query.get("include_summaries") or ["1"])[0] != "0"
+            bundles = {bid: self._supplier_bundle(bid, group) for bid, group in by_batch.items()} if include_summaries else {}
+            from .live_archive import archive_sequence
+            sequence = archive_sequence(self.settings.db_path)
             # 供应商群资料请求：卡片和办理弹窗里要看到**真正要发的草稿**，
             # 不是 sop_engine 写的那句占位说明（「群聊已核验；群消息草稿已生成…」）。
             for row in items:
@@ -613,12 +535,10 @@ class TeamHandler(BaseHTTPRequestHandler):
                 if "供应商群资料请求" not in title:
                     continue
                 bundle = bundles.get(str(row.get("batch_id") or ""))
-                if bundle and bundle.get("summary"):
-                    row["detail"] = bundle["summary"]
-                    row["note"] = bundle["summary"]
-                    row["supplier_question"] = True
+                row["detail"] = row["note"] = (bundle or {}).get("summary") or "打开本批追问，核对最新资料。"
+                row["supplier_question"] = True
             self._send_json({"ok": True, "items": items, "counts": self.store.todo_counts(),
-                             "summaries": {bid: b["summary"] for bid, b in bundles.items()},
+                             "archive_seq": sequence, "summaries": {bid: b["summary"] for bid, b in bundles.items()},
                              "summary_todo_ids": {bid: b["todo_ids"] for bid, b in bundles.items()}})
             return
 
@@ -935,7 +855,7 @@ class TeamHandler(BaseHTTPRequestHandler):
                     pm = str(f.get("parent_msgid") or "")
                     idx = group_idx.get(pm, 0)
                     group_idx[pm] = idx + 1
-                    # 图片规格：宽高 + 是否 1:1 + 是否 ≥1000px（用户要按规则核对）
+                    # 图片规格：宽高 + 是否 1:1 + 是否 >1000px（用户要按规则核对）
                     width = height = 0
                     if kind == "image":
                         try:
@@ -1426,7 +1346,7 @@ class TeamHandler(BaseHTTPRequestHandler):
             rows = [r for r in self.store.todos_for(None, "open")
                     if str(r.get("batch_id") or "") == batch_id]
             self._prepare_templates(rows)
-            self._send_json({"ok": True, **self._supplier_bundle(batch_id, rows, use_ai=True)})
+            self._send_json({"ok": True, **self._supplier_bundle(batch_id, rows)})
             return
 
         if path == "/api/kdocs/write/plan":
@@ -1601,50 +1521,6 @@ class TeamHandler(BaseHTTPRequestHandler):
                        for c, b in seen.items() if c not in aliases]
             self._send_json({"ok": True, "aliases": list(aliases.values()),
                              "missing": sorted(missing, key=lambda x: x["supplier_code"])})
-            return
-
-        if path == "/api/report/finish":
-            # 「整理完成汇报」草稿：实时从资料整理群/运营部-后端的最新完成汇报学写法，
-            # 再从本批次的群聊、私聊、奥塔表行取事实。
-            # 2026-11-16：加持久化缓存（report_cache）——以前每点一次都重新调模型，
-            # 连点几次就堆一串几十秒的请求，页面卡死、过很久一起弹窗。
-            # 现在：source_hash 没变直接用缓存（毫秒级），变了才重新生成。
-            user = self._require()
-            if not user:
-                return
-            query = urllib.parse.parse_qs(parsed.query)
-            batch_id = (query.get("batch_id") or [""])[0].strip()
-            if not batch_id:
-                self._send_json({"ok": False, "error": "缺少 batch_id"}, 400)
-                return
-            # 命中缓存直接返回（除非显式 force=1）
-            _force = (query.get("force") or [""])[0] == "1"
-            if not _force:
-                _cached_report = self.store.get_finish_cache(batch_id)
-                if _cached_report and _cached_report.get("text"):
-                    self._send_json({"ok": True, **_cached_report, "cached": True})
-                    return
-            from .report_draft import generate_finish_report
-
-            rows = self.store.kdocs_rows(batch_id)
-            first = (rows[0].get("fields") or {}) if rows else {}
-            _client = None
-            try:
-                from .llm_proxy import ProxyClient
-
-                _client = ProxyClient.from_settings(self.settings)
-            except Exception:
-                _client = None
-            rep = generate_finish_report(self.settings.db_path, batch_id, rows, client=_client)
-            images = [p for p in (first.get("图片") or []) if p] if isinstance(
-                first.get("图片"), (list, tuple)) else []
-            payload = {"ok": True, "batch_id": batch_id, "images": images, **rep}
-            # 写持久化缓存（source_hash + 生成时间），下次点击毫秒级返回
-            try:
-                self.store.set_finish_cache(batch_id, payload)
-            except Exception:
-                pass
-            self._send_json(payload)
             return
 
         if path == "/api/kdocs/write/apply":
@@ -2440,6 +2316,43 @@ class TeamHandler(BaseHTTPRequestHandler):
         path = parsed.path
         body = _json_body(self)
 
+        if path == "/api/batch/roster/confirm":
+            if not self._require("data"):
+                return
+            batch_id = str(body.get("batch_id") or "").strip()
+            fingerprint = str(body.get("fingerprint") or "").strip()
+            if not batch_id or not fingerprint or len(fingerprint) > 128 or body.get("confirm") is not True:
+                self._send_json({"ok": False, "error": "请核对开发附件中的 SKU 清单后确认"}, 400)
+                return
+            from .batch_evidence import confirm_developer_roster
+            try:
+                evidence = confirm_developer_roster(self.settings, self.store, batch_id, fingerprint,
+                                                    note="数据岗在工作台核对并确认开发附件")
+            except ValueError as exc:
+                self._send_json({"ok": False, "error": str(exc)}, 409)
+                return
+            self._send_json({"ok": True, **evidence})
+            return
+
+        if path == "/api/netdisk/upload/confirm":
+            user = self._require("data")
+            if not user:
+                return
+            batch_id = str(body.get("batch_id") or "").strip()
+            plan_id = str(body.get("plan_id") or "").strip()
+            if not batch_id or len(batch_id) > 128 or not plan_id or len(plan_id) > 128 or body.get("confirm") is not True:
+                self._send_json({"ok": False, "error": "请预览本批次文件后确认上传"}, 400)
+                return
+            if self._stock_gate(batch_id):
+                return
+            from .netdisk_delivery import Delivery, DeliveryError
+            try:
+                receipt = Delivery(self.settings, self.store).confirm(batch_id, plan_id, True, user["username"])
+                self._send_json({"ok": True, "receipt": receipt})
+            except DeliveryError as exc:
+                self._send_json({"ok": False, "error": str(exc)}, exc.status)
+            return
+
         if path == "/api/register":
             result = self.store.register(
                 str(body.get("username") or ""),
@@ -2598,6 +2511,12 @@ class TeamHandler(BaseHTTPRequestHandler):
             if not batch_id:
                 self._send_json({"ok": False, "error": "缺少 batch_id"}, 400)
                 return
+            if user["role"] not in {"data", "admin"}:
+                self._send_json({"ok": False, "error": "需要数据岗权限"}, 403)
+                return
+            if status in {"uploaded", "requested"}:
+                self._send_json({"ok": False, "error": "请在批次详情打开上传网盘，按清单核验交付。"}, 409)
+                return
             if not self.store.set_archive_status(
                 batch_id,
                 status,
@@ -2747,7 +2666,7 @@ class TeamHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/batch/bind_group":
-            user = self._require()
+            user = self._require("data")
             if not user:
                 return
             batch_id = str(body.get("batch_id") or "").strip()
@@ -2759,7 +2678,11 @@ class TeamHandler(BaseHTTPRequestHandler):
             if not group:
                 self._send_json({"ok": False, "error": "只能选择已加入且已归档的群"}, 404)
                 return
-            count = self.store.bind_batch_group(batch_id, roomid)
+            try:
+                count = self.store.bind_batch_group(batch_id, roomid)
+            except ValueError as exc:
+                self._send_json({"ok": False, "error": str(exc)}, 400)
+                return
             self.store.add_change(
                 user_id=user["id"], feedback_id=None, kind="group_bind",
                 target=batch_id, field="供应商群确认", old_value="候选群",

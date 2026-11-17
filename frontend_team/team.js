@@ -147,7 +147,9 @@
         (t.status === "done" ? "已处理" : "有问题") + "</span>";
 
       var copyBtn = "";
-      if (t.status === "open") {
+      if (t.status === "open" && t.supplier_question && t.batch_id) {
+        copyBtn = '<button class="btn small" data-check-fields="' + esc(t.batch_id) + '">核对本批追问</button>';
+      } else if (t.status === "open") {
         copyBtn = '<button class="btn small edit-template" data-edit-note="' + t.id + '">修改模板</button>' +
           (templateBody(t) ? '<button class="btn small copy-template" data-copy-note="' + t.id + '">复制模板</button>' : '');
       }
@@ -318,6 +320,9 @@
         render();
       });
     });
+    root.querySelectorAll("[data-check-fields]").forEach(function (button) {
+      button.onclick = function () { showEvidencePanel(button.dataset.checkFields, "questions"); };
+    });
     items = items || state.todos || [];
     function refresh() {
       if (afterDecision) afterDecision();
@@ -390,7 +395,7 @@
     var ta = document.createElement("textarea");
     ta.value = text;
     ta.style.cssText = "position:fixed;left:-9999px;top:0";
-    document.body.appendChild(ta);
+    (Array.from(document.querySelectorAll("dialog[open]")).pop() || document.body).appendChild(ta);
     ta.select();
     try { return document.execCommand("copy"); } catch (e) { return false; } finally { ta.remove(); }
   }
@@ -870,26 +875,294 @@
     toast("已复制模板");
   }
 
-  async function batchSummaryAction(batch, edit) {
-    if (!batch) { toast("请先选择具体批次"); return; }
+  function workDialog(title, batchId) {
+    var dialog = document.createElement("dialog");
+    dialog.className = "work-dialog";
+    dialog.setAttribute("aria-label", title + " · " + batchId);
+    dialog.innerHTML = '<header class="work-dialog-head"><div><span class="batch-tag">' + esc(batchId) +
+      '</span><h2>' + esc(title) + '</h2></div><button class="dialog-x" type="button" aria-label="关闭">×</button></header>' +
+      '<div class="work-dialog-body" aria-live="polite">正在读取…</div><footer class="work-dialog-foot"></footer>';
+    document.body.appendChild(dialog);
+    dialog.addEventListener("close", function () { dialog.remove(); });
+    dialog.addEventListener("click", function (e) { if (e.target === dialog) dialog.close(); });
+    dialog.querySelector(".dialog-x").onclick = function () { dialog.close(); };
+    dialog.showModal();
+    return {node: dialog, body: dialog.querySelector(".work-dialog-body"), foot: dialog.querySelector("footer")};
+  }
+
+  async function batchEvidence(batchId) {
+    var res = await api("/api/batch/evidence?batch_id=" + encodeURIComponent(batchId), {cache: "no-store"});
+    if (!res.body.ok) throw new Error(res.body.error || "暂时无法读取批次资料");
+    var evidence = res.body.evidence || res.body;
+    if (!evidence.fingerprint || !Array.isArray(evidence.questions) || !Array.isArray(evidence.fields)) {
+      throw new Error("证据清单不完整，请刷新重试");
+    }
+    return evidence;
+  }
+
+  async function showCollectorStatus(element) {
+    if (!element) return;
     try {
-      var response = await api("/api/batch/drafts?batch_id=" + encodeURIComponent(batch.id));
-      var d = response.body || {};
-      if (!d.ok) throw new Error();
-      if (!d.summary || !(d.items || []).length) { toast("该批次暂无供应商追问"); return; }
-      if (!edit) {
-        await copyReviewedTemplate(d.summary, (d.items || []).map(function (t) { return t.id; }), batch.id, d.roomid, "supplier_group");
-        return;
+      var response = await api("/api/collector/status", {cache:"no-store"});
+      var record = response.body;
+      if (!record.ok || !record.state) throw new Error();
+      var labels = {connected:"采集已连接", error:"采集异常", stale:"同步状态已过期", unconfigured:"尚未配置采集"};
+      var stamp = Number(record.checked_at), time = "";
+      if (Number.isFinite(stamp) && stamp > 0)
+        time = new Date(stamp * 1000).toLocaleString("zh-CN",{hour12:false});
+      element.className = "collector-status" + (record.state === "connected" ? "" : " needs-check");
+      element.textContent = (labels[record.state] || "采集状态未知") +
+        (record.code != null && record.state === "error" ? "（" + record.code + "）" : "") +
+        (time ? " · 检查于 " + time : "") +
+        (record.state !== "connected" ? "。仅能核对已同步资料；更新的群消息可能尚未收录。" : "");
+      if (record.message) element.title = record.message;
+    } catch (_) {
+      element.className = "collector-status needs-check";
+      element.textContent = "无法读取采集状态，当前仅能核对本地已有资料。";
+    }
+  }
+
+  async function writeCopy(text) {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      try { await navigator.clipboard.writeText(text); return true; } catch (_) { /* local fallback */ }
+    }
+    return fallbackCopy(text);
+  }
+
+  function sourceDetails(evidence) {
+    var sources = new Map((evidence.sources || []).map(function (source) { return [source.id, source]; }));
+    var labels = {confirmed: "已核实", missing: "缺少", ambiguous: "待澄清", noncompliant: "不合格", review:"已收到，待内部核验", promised:"已答应提供", unavailable:"已说明无法提供"};
+    return '<details class="evidence-details"><summary>查看字段与来源（' + evidence.fields.length + '）</summary><dl>' +
+      evidence.fields.map(function (field) {
+        var refs = (field.source_refs || []).map(function (id) {
+          var src = sources.get(id);
+          return src ? esc(src.label || src.id) : "";
+        }).filter(Boolean);
+        var value = Array.isArray(field.value) ? field.value.join("、") : field.value;
+        return '<div><dt>' + esc(field.label || field.key) + (field.sku ? '<small>' + esc(field.sku) + '</small>' : '') + '</dt><dd><span class="evidence-status">' +
+          esc(labels[field.status] || field.status) + '</span>' + (value ? ' ' + esc(value) : '') +
+          (field.detail ? '<small>' + esc(field.detail) + '</small>' : '') +
+          (refs.length ? '<small>来源：' + refs.join("、") + '</small>' : '') + '</dd></div>';
+      }).join("") + "</dl></details>";
+  }
+
+  function reportRoster(evidence) {
+    var selection = evidence.developer_roster_selection || {};
+    var candidates = (evidence.developer_roster_candidates || []).filter(function (candidate) {
+      return candidate.fingerprint && Array.isArray(candidate.skus) && candidate.skus.length;
+    });
+    if (selection.state === "confirmed" && candidates.some(function (c) { return c.fingerprint === selection.fingerprint; })) {
+      return '<p class="roster-confirmed">已确认开发附件清单 · ' + esc(selection.sku_count) + ' 个 SKU</p>';
+    }
+    var conflicting = evidence.roster_conflict === true || selection.state === "stale" ||
+      (evidence.roster_conflict == null && (evidence.limitations || []).some(function (s) {
+        return /SKU/i.test(s) && /冲突|不一致|不相符/.test(s);
+      }));
+    if (!conflicting || !candidates.length) return "";
+    var sources = new Map((evidence.sources || []).map(function (s) { return [s.id, s.label]; }));
+    var choices = candidates.map(function (candidate) {
+      var label = sources.get(candidate.source_ref) || ("开发批次附件 #" + candidate.source_seq);
+      return '<label class="roster-option"><input type="radio" name="report-roster" required value="' + esc(candidate.fingerprint) +
+        '"><span><strong>' + esc(label) + '</strong><small>' + esc(candidate.sku_count) + ' 个 SKU' +
+        (candidate.source_sha256 ? ' · 文件指纹 ' + esc(candidate.source_sha256.slice(0,12)) : '') +
+        '</small><span class="roster-skus">' + esc(candidate.skus.join('、')) + '</span></span></label>';
+    }).join("");
+    return '<details class="roster-check"><summary>' + (selection.state === "stale" ?
+      '附件已更新，重新核对 SKU 清单' : 'SKU 清单有冲突，核对开发附件') + '</summary>' +
+      '<form><fieldset><legend>选择作为本批汇报依据的附件版本</legend>' + choices +
+      '</fieldset><button class="btn small" type="submit" disabled>确认采用所选清单</button></form></details>';
+  }
+
+  function showEvidencePanel(batchId, mode) {
+    var titles = {questions: "复制全部追问", developer: "给开发的确认模板", report: "整理完成汇报"};
+    var panel = workDialog(titles[mode], batchId);
+    async function load(notice) {
+      panel.body.oninput = null;
+      panel.foot.innerHTML = "";
+      panel.body.textContent = "正在核对当前批次资料…";
+      try {
+        var evidence = await batchEvidence(batchId);
+        if (!panel.node.open) return;
+        var allowed = new Set(["missing", "ambiguous", "noncompliant"]);
+        function fieldFor(q, sku) {
+          return evidence.fields.find(function (f) {
+            return f.key === (q.field_key || q.key) && (f.sku || "") === sku && f.status === q.status;
+          });
+        }
+        var questions = evidence.questions.filter(function (q) {
+          var scope = q.skus && q.skus.length ? q.skus : [""];
+          return allowed.has(q.status) && scope.every(function (sku) { return !!fieldFor(q, sku); }) && String(q.question || "").trim();
+        });
+        var text = mode === "report" ? evidence.finish_report : evidence.developer_template;
+        var status = '<p class="work-notice" role="status"' + (notice ? '' : ' hidden') + '>' + esc(notice || "") + '</p>';
+        var content;
+        if (mode === "questions") {
+          var reviewNeeded = evidence.fields.some(function (f) { return allowed.has(f.status) || f.status === "review"; });
+          content = questions.length ? '<p class="work-lede">勾选要向供应商核实的字段，可先修改问法。</p>' +
+            questions.map(function (q, i) {
+              var f = fieldFor(q, q.skus && q.skus.length ? q.skus[0] : "");
+              return '<div class="question-line"><label class="question-check"><input type="checkbox" checked data-choice="' + i +
+                '"><span>' + esc(f.label || q.field_key || q.key) + (q.skus && q.skus.length ? ' · ' + esc(q.skus.join("、")) : '') + '</span></label><textarea rows="2" data-question="' + i +
+                '" aria-label="' + esc((f.label || q.key) + "的问法") + '">' + esc(q.question) + '</textarea></div>';
+            }).join("") : '<p class="work-empty">' + (reviewNeeded ?
+              '有字段尚待核实。请先检查下方资料与来源，当前没有可复制的追问。' :
+              '当前没有需要向供应商追问的字段。') + '</p>';
+        } else {
+          var missing = Array.from(new Set(evidence.fields.filter(function (f) { return allowed.has(f.status); })
+                                       .map(function (f) { return f.label || f.key; })));
+          content = (text ? '<label class="work-label">' + (mode === "report" ? "汇报正文" : "私聊确认内容") +
+            '<textarea class="evidence-text" rows="8">' + esc(text) + '</textarea></label>' :
+            '<p class="work-empty">当前资料不足，暂无可复制正文。</p>') +
+            (mode === "report" && missing.length ? '<p class="work-note">待核实：' + esc(missing.join("、")) + '</p>' : '');
+        }
+        var limits = evidence.limitations || [];
+        var limitsHtml = limits.length ? '<details class="evidence-details"><summary>资料核对范围（' + limits.length +
+          '）</summary><ul>' + limits.map(function (v) { return '<li>' + esc(v) + '</li>'; }).join("") + '</ul></details>' : '';
+        var rosterHtml = mode === "report" && ["data","admin"].includes(state.user.role) ? reportRoster(evidence) : "";
+        panel.body.innerHTML = status + '<p class="collector-status">正在核对采集状态…</p>' + rosterHtml + content + limitsHtml + sourceDetails(evidence);
+        showCollectorStatus(panel.body.querySelector(".collector-status"));
+        var rosterForm = panel.body.querySelector(".roster-check form");
+        var rosterBusy = false;
+        if (rosterForm) {
+          var confirmButton = rosterForm.querySelector("button");
+          rosterForm.onchange = function () { confirmButton.disabled = !rosterForm.querySelector("input:checked"); };
+          rosterForm.onsubmit = async function (event) {
+            event.preventDefault();
+            var checked = rosterForm.querySelector("input:checked");
+            if (!checked || confirmButton.disabled) return;
+            rosterBusy = true;
+            if (button) button.disabled = true;
+            confirmButton.disabled = true;
+            rosterForm.querySelector("fieldset").disabled = true;
+            try {
+              var confirmed = await post("/api/batch/roster/confirm", {batch_id:batchId, fingerprint:checked.value, confirm:true});
+              if (!panel.node.open) return;
+              if (!confirmed.body.ok) throw new Error(confirmed.body.error || "清单确认失败，请核对最新附件。");
+              await load("已提交清单确认，以下为最新批次资料。");
+            } catch (err) {
+              if (panel.node.open) await load(err.message || "无法确认清单，请核对最新资料后重试。");
+            }
+          };
+        }
+        if (mode === "questions" ? !questions.length : !text) return;
+        var button = document.createElement("button");
+        button.className = "btn primary";
+        button.textContent = mode === "questions" ? "复制已选追问" : mode === "report" ? "复制汇报" : "复制给开发";
+        panel.foot.appendChild(button);
+        function selectedText() {
+          if (mode !== "questions") return panel.body.querySelector(".evidence-text").value.trim();
+          return Array.from(panel.body.querySelectorAll("[data-choice]:checked")).map(function (box) {
+            return panel.body.querySelector('[data-question="' + box.dataset.choice + '"]').value.trim();
+          }).filter(Boolean).join("\n");
+        }
+        panel.body.oninput = function () { button.disabled = rosterBusy || !selectedText(); };
+        button.onclick = async function () {
+          if (rosterBusy) return;
+          button.disabled = true;
+          var message = panel.body.querySelector('[role="status"]');
+          try {
+            var current = await batchEvidence(batchId);
+            if (!panel.node.open || rosterBusy || !button.isConnected) return;
+            if (evidence.fingerprint !== current.fingerprint) {
+              await load("批次资料已更新，请重新核对后复制。");
+              return;
+            }
+            if (!await writeCopy(selectedText())) throw new Error("剪贴板不可用，请选中正文手动复制。");
+            message.textContent = "已复制到剪贴板";
+            message.hidden = false;
+          } catch (err) {
+            message.textContent = err.message || "核对失败，请重试。";
+            message.hidden = false;
+          } finally { if (button.isConnected) button.disabled = rosterBusy || !selectedText(); }
+        };
+      } catch (err) {
+        if (panel.node.open) panel.body.textContent = err.message || "读取失败，请稍后再试。";
       }
-      showTemplateEditor("修改全部追问 · " + batch.id, d.summary, async function (content, close) {
-        try {
-          var saved = await post("/api/template/draft", {todo_id: 0, batch_id: batch.id, roomid: d.roomid, target_type: "supplier_group", content: content});
-          if (!saved.body.ok) throw new Error();
-          close();
-          toast("已确认，现在可以点「复制全部追问」");
-        } catch (_) { toast("确认失败，请重试", true); }
-      });
-    } catch (_) { toast("读取批次追问失败", true); }
+    }
+    load("");
+  }
+
+  function batchSummaryAction(batch) {
+    if (!batch) return toast("请先选择批次", true);
+    showEvidencePanel(batch.id, "questions");
+  }
+
+  function showFinishReport(batchId) { showEvidencePanel(batchId, "report"); }
+
+  function showAppMsgDialog(batchId) { showEvidencePanel(batchId, "developer"); }
+
+  function receiptText(r) {
+    if (!r) return "暂无上传回执";
+    var labels = {running: "正在上传", completed: "上传完成", failed: "上传失败", interrupted: "上传中断"};
+    return (labels[r.status] || "状态待核对") + " · " + (r.done || 0) + "/" + (r.total || 0) + " 个文件" +
+      (r.id ? " · 回执 " + r.id : "") + (r.message ? " · " + r.message : "");
+  }
+
+  function showNamingPreview(batchId, roomid, triggerBtn, onRequested) {
+    var panel = workDialog("上传网盘", batchId);
+    var timer = null;
+    panel.node.addEventListener("close", function () { clearTimeout(timer); }, {once: true});
+    async function follow() {
+      if (!panel.node.open) return;
+      try {
+        var res = await api("/api/netdisk/upload/receipt?batch_id=" + encodeURIComponent(batchId), {cache: "no-store"});
+        if (!res.body.ok) throw new Error(res.body.error || "读取回执失败");
+        var receipt = res.body.receipt;
+        panel.body.textContent = receiptText(receipt);
+        if (receipt && receipt.status === "running") timer = setTimeout(follow, 1800);
+        if (receipt && receipt.status !== "running" && onRequested) onRequested();
+      } catch (err) { panel.body.textContent = err.message || "回执查询失败，请重新打开核对。"; }
+    }
+    async function preview() {
+      try {
+        var res = await api("/api/netdisk/upload/preview?batch_id=" + encodeURIComponent(batchId), {cache: "no-store"});
+        if (!res.body.ok) throw new Error(res.body.error || "无法预览上传清单");
+        if (!panel.node.open) return;
+        var plan = res.body, items = plan.items || [];
+        var receipts = await api("/api/netdisk/upload/receipt?batch_id=" + encodeURIComponent(batchId), {cache: "no-store"});
+        if (!receipts.body.ok) throw new Error(receipts.body.error || "读取回执失败");
+        if (!panel.node.open) return;
+        var previous = receipts.body.receipt;
+        if (previous && previous.status === "running") { await follow(); return; }
+        var condition = {allowed:"权限检查允许", denied:"权限检查拒绝", unknown:"尚未确定"};
+        panel.body.innerHTML = '<dl class="disk-check">' +
+          '<div><dt>连接</dt><dd>' + (!plan.configured ? '未配置网盘' :
+                plan.connection_verified ? '已通过只读连接检查' : '已有配置，连接尚未通过核验') + '</dd></div>' +
+          '<div><dt>写入条件</dt><dd>' + esc(condition[plan.writable_condition] || '尚未确定') + '</dd></div>' +
+          (plan.target_exists === false && plan.check_stage === "target_missing" ?
+            '<div><dt>目标目录</dt><dd>尚未建立' + (plan.parent_create_rights === "allowed" ? '；父目录允许新建文件和子目录' : '') + '</dd></div>' : '') +
+          '<div><dt>本机策略</dt><dd>' + (plan.write_enabled === true ? '已允许写入' : '只读检查，禁止上传') + '</dd></div>' +
+          (plan.checked_at ? '<div><dt>检查时间</dt><dd>' + esc(plan.checked_at) + '</dd></div>' : '') + '</dl>' +
+          '<p class="work-lede">' + esc(plan.message || ("候选文件：" + items.length + " 个")) +
+          '</p>' + (previous ? '<p class="work-note">' + esc(receiptText(previous)) + '</p>' : '') +
+          (items.length ? '<ul class="upload-list">' + items.map(function (item) {
+            return '<li><strong>' + esc(item.source_name) + '</strong><span>' + esc(item.destination) + '</span>' +
+              (item.available === false ? '<small>' + esc(item.reason || "文件不可用") + '</small>' : '') + '</li>';
+          }).join("") + '</ul>' : '');
+        var can = plan.write_enabled === true && plan.configured && !plan.blocked && plan.can_upload && plan.plan_id && items.length &&
+                  ["data", "admin"].includes(state.user.role);
+        if (!can) return;
+        var send = document.createElement("button");
+        send.className = "btn primary"; send.textContent = "确认上传 " + items.length + " 个文件";
+        panel.foot.appendChild(send);
+        send.onclick = async function () {
+          send.disabled = true;
+          try {
+            var posted = await post("/api/netdisk/upload/confirm", {batch_id: batchId, plan_id: plan.plan_id, confirm: true});
+            if (!posted.body.ok || !posted.body.receipt) throw new Error(posted.body.error || "没有收到上传回执");
+            if (!panel.node.open) return;
+            panel.foot.innerHTML = "";
+            panel.body.textContent = receiptText(posted.body.receipt);
+            if (onRequested) onRequested();
+            if (posted.body.receipt.status === "running") timer = setTimeout(follow, 1200);
+          } catch (err) {
+            panel.foot.innerHTML = "";
+            panel.body.textContent = (err.message || "确认失败") + "。请重新打开上传预览，核实回执后再试。";
+          }
+        };
+      } catch (err) { if (panel.node.open) panel.body.textContent = err.message || "无法预览，请稍后重试。"; }
+    }
+    preview();
   }
 
   /* AI 已审核资料：按批次汇总已经拿到的全部资料（图片/文档/表格/压缩包）。
@@ -901,25 +1174,26 @@
     var curBatch = state.workflowBatch || "";
     if (!curBatch) {
       box.innerHTML = '<div class="card" style="padding:16px 20px">' +
-        '<div style="font-size:15.5px;font-weight:600">📦 AI 已审核资料</div>' +
+        '<div style="font-size:15.5px;font-weight:600">本批已收资料</div>' +
         '<div class="muted" style="font-size:12.5px;margin-top:6px">' +
-        "在上方「批次快捷操作」的下拉里选一个批次，这里就显示那个批次 AI 已拿到并核对过的全部资料。</div></div>";
+        "在上方「批次快捷操作」的下拉里选一个批次，这里就显示那个批次 已收录的资料。</div></div>";
       state.matCacheKey = "";
       state.materialsHtml = "";
       return;
     }
     // 页面每 3 秒整页重绘会重建这块 DOM，之前每次都先显示「正在汇总…」再填内容，
     // 看起来一直在抖。现在：有缓存就先用缓存同步渲染（视觉零变化），后台再静默刷新。
-    if (!box.dataset.painted && state.materialsHtml) {
+    if (!box.dataset.painted && state.matCacheKey === curBatch && state.materialsHtml) {
       box.innerHTML = state.materialsHtml;
       box.dataset.painted = "1";
-    } else if (!box.dataset.painted && !state.materialsHtml) {
+    } else if (state.matCacheKey !== curBatch || !box.dataset.painted) {
       box.innerHTML = '<div class="muted" style="padding:14px 2px">正在汇总 AI 已拿到的资料…</div>';
     }
     if (state.matCacheKey === curBatch && state.materialsHtml) {
       box.innerHTML = state.materialsHtml;
     }
     api("/api/materials?batch_id=" + encodeURIComponent(curBatch)).then(function (res) {
+      if (state.workflowBatch !== curBatch || !box.isConnected) return;
       var data = (res && res.body) || {};
       if (!data.ok) { box.innerHTML = '<div class="muted">资料汇总失败：' + esc(data.error || "") + "</div>"; return; }
       var list = (data.batches || []).filter(function (b) { return b.total > 0; });
@@ -946,15 +1220,15 @@
         if (c.excel) bits.push("表格 " + c.excel);
         if (c.archive) bits.push("压缩包 " + c.archive);
         if (c.other) bits.push("其他 " + c.other);
-        // 图片规格标签：宽高 + 是否 1:1 + 是否 ≥1000px（按用户给的产品图规则核对）
+        // 产品图需为正方形，宽和高均须严格大于 1000 像素。
         var specOf = function (it) {
           var out = "";
           if (it.kind === "image" && it.width && it.height) {
             var ratioOk = Math.abs(it.width / it.height - 1) <= 0.02;
-            var bigOk = Math.min(it.width, it.height) >= 1000;
+            var bigOk = Math.min(it.width, it.height) > 1000;
             out += '<span class="tag" style="margin-left:2px">' + it.width + "×" + it.height + "</span>" +
               '<span class="tag ' + (ratioOk ? "ok" : "warn") + '" style="margin-left:2px" title="产品图要求比例 1:1">1:1 ' + (ratioOk ? "✓" : "✗") + "</span>" +
-              '<span class="tag ' + (bigOk ? "ok" : "warn") + '" style="margin-left:2px" title="产品图要求最小边 ≥1000px">≥1000 ' + (bigOk ? "✓" : "✗") + "</span>";
+              '<span class="tag ' + (bigOk ? "ok" : "warn") + '" style="margin-left:2px" title="产品图的宽和高都须大于 1000 像素">&gt;1000 ' + (bigOk ? "✓" : "✗") + "</span>";
             if (it.zh === true) out += '<span class="tag warn" style="margin-left:2px" title="产品图不能含中文">图内中文 ✗</span>';
             else if (it.zh === false) out += '<span class="tag ok" style="margin-left:2px" title="图内无中文">图内中文 ✓</span>';
             if (it.same_sku === false) out += '<span class="tag warn" style="margin-left:2px" title="与首图比对疑似不同款，需人工确认">疑似不同款</span>';
@@ -1011,7 +1285,7 @@
       }).join("");
       var html = '<div class="card" style="padding:16px 20px">' +
         '<div style="display:flex;justify-content:space-between;align-items:baseline;gap:12px;flex-wrap:wrap">' +
-        '<div><div style="font-size:15.5px;font-weight:600">📦 AI 已审核资料 · ' + esc(curBatch) + "</div>" +
+        '<div><div style="font-size:15.5px;font-weight:600">本批已收资料 · ' + esc(curBatch) + "</div>" +
         '<div class="muted" style="font-size:12.5px;margin-top:5px">' +
         (list.length ? "这个批次 AI 已经拿到并核对过 " + grand + " 个文件，只读展示，无需确认。" :
           "这个批次还没有拿到资料（群里还没发文件，或文件还在解析）。") + "</div></div></div>" +
@@ -1063,7 +1337,7 @@
   function pageWorkflow() {
     var role = state.user && state.user.role;
     Promise.all([
-      api("/api/todos?status=open"),
+      api("/api/todos?status=open&include_summaries=0"),
       api("/api/supplier/aliases"),
       api("/api/groups"),
       api("/api/batches").catch(function () { return { body: { batches: [] } }; })
@@ -1126,26 +1400,22 @@
       var openCount = batches.reduce(function (count, batch) { return count + batch.items.length; }, 0);
       var identityCount = batches.filter(function (b) { return b.stage.key === "identity"; }).length;
       var groupCount = batches.filter(function (b) { return b.stage.key === "group"; }).length;
-      var summaries = todoBody.summaries || {};
-      var askCount = function (id) { return (String(summaries[id] || "").match(/^\s*\d+[.、．]\s*/gm) || []).length; };
-      var totalAsk = batches.reduce(function (n,b) { return n + askCount(b.id); }, 0);
       // 按「有群 / 未拉群」过滤后的批次（未拉群的取不到聊天记录）
       var visibleBatches = batches.filter(function (x) {
         if (state.wfGroupFilter === "has") return x.hasGroup !== false;
         if (state.wfGroupFilter === "none") return x.hasGroup === false;
         return true;
       });
-      var wfOpts = '<option value="">全部批次（' + openCount + ' 条待办 / ' + totalAsk + ' 条追问）</option>' + batches.map(function (b) {
-        return '<option value="' + esc(b.id) + '">' + esc(b.id) + '（' + b.items.length + ' 条待办 / ' + askCount(b.id) + ' 条追问）</option>';
+      var wfOpts = '<option value="">全部批次</option>' + visibleBatches.map(function (b) {
+        return '<option value="' + esc(b.id) + '">' + esc(b.id) + '（' + b.items.length + ' 条待办）</option>';
       }).join("");
-      var workflowToolbar = '<div class="card wf-toolbar"><div><div class="wf-toolbar-title">批次快捷操作</div><div class="wf-toolbar-sub">选择批次后，可以合并追问并复制到对应的供应商群。</div></div>' +
-        '<select aria-label="选择批次" id="wf-batch-select" class="wf-batch-select">' + wfOpts + '</select>' +
-        '<div class="wf-toolbar-actions"><button id="wf-edit-all" class="btn small edit-template">修改全部追问</button><button id="wf-copy-all" class="btn small copy-template">📋 复制全部追问</button>' +
-        (role === "developer" ? "" : '<button id="wf-dev-copy" class="btn small copy-template">📋 复制确认模板给开发</button>') +
-        '<button id="wf-alias" class="btn small">🏷 供应商缩写</button></div>' +
-        '<div id="wf-toolbar-hint" class="muted" style="font-size:12px;margin-top:8px"></div></div>';
-      $("main").innerHTML = pageHead("批次工作流",
-        "由数据填写私聊确认的供应商信息，按批次处理群内资料") +
+      var workflowToolbar = '<section class="card wf-toolbar"><div class="wf-toolbar-top"><h3>批次快捷操作</h3>' +
+        '<label class="wf-select-label">当前批次<select id="wf-batch-select" class="wf-batch-select">' + wfOpts + '</select></label></div>' +
+        '<div class="wf-toolbar-actions"><button id="wf-copy-all" class="btn primary">复制全部追问</button>' +
+        (role === "developer" ? "" : '<button id="wf-dev-copy" class="btn">复制确认模板给开发</button>') +
+        '<button id="wf-alias" class="btn">核实供应商缩写</button></div></section>';
+      $("main").innerHTML = pageHead("批次工作流") +
+        '<p id="workflow-collector-status" class="collector-status">正在核对采集状态…</p>' +
         statCards([
           { n: batches.length, l: "当前批次", t: "按批次统一处理" },
           { n: identityCount, l: "待确认供应商", t: "先处理私聊信息" },
@@ -1160,14 +1430,10 @@
         '<option value="has"' + (state.wfGroupFilter === "has" ? " selected" : "") + '>有供应商群（' + batches.filter(function (x) { return x.hasGroup !== false; }).length + '）</option>' +
         '<option value="none"' + (state.wfGroupFilter === "none" ? " selected" : "") + '>未拉群（' + batches.filter(function (x) { return x.hasGroup === false; }).length + '）</option>' +
         '</select></div>' +
-        '<div class="card" style="border-left:4px solid #175cd3">' +
-        '<h3 style="margin-bottom:6px">当前处理顺序</h3>' +
-        '<div class="muted" style="line-height:1.8">① 私聊确认供应商名称和批次　→　② 确认目标供应商群　→　③ 查看文字、图片、文件和引用证据　→　④ 审核模板并人工复制发送　→　⑤ 等待新回复并完成资料归档</div></div>' +
         (visibleBatches.length ? '<div class="wf-grid">' + visibleBatches.map(function (b) {
           var room = b.items.filter(function (x) { return x.roomid; })[0];
           var boundGroup = room && groups.find(function (g) { return g.roomid === room.roomid; });
           var roomLabel = boundGroup && (boundGroup.display_name || boundGroup.group_name || boundGroup.supplier_name);
-          var noteCount = b.items.filter(function (x) { return Boolean(templateBody(x)); }).length;
           return '<article class="wf-card" data-wf-card="' + esc(b.id) + '">' +
             '<div class="wf-card-head"><div><div class="wf-code">' + esc(b.id) + '</div>' +
             '<div class="muted" style="font-size:12px">供应商缩写：' + esc(b.code || "待识别") +
@@ -1175,7 +1441,7 @@
             '</div></div>' +
             '<span class="wf-stage" style="color:' + b.stage.color + ';border-color:' + b.stage.color + '">' + esc(b.stage.label) + '</span></div>' +
             '<div class="wf-steps"><span class="wf-step ' + (b.stage.key === "identity" ? "now" : "ok") + '">私聊信息</span><i>→</i><span class="wf-step ' + (b.stage.key === "group" ? "now" : (room ? "ok" : "")) + '">选供应商群</span><i>→</i><span class="wf-step ' + (b.stage.key === "review" ? "now" : "") + '">模板审核</span><i>→</i><span class="wf-step">资料收尾</span></div>' +
-            '<div class="wf-metrics"><span>候选群 ' + b.candidates.length + ' 个</span><span>待办 ' + b.items.length + ' 条</span>' + (noteCount ? '<span>模板 ' + noteCount + ' 条</span>' : '') + '</div>' +
+            '<div class="wf-metrics"><span>候选群 ' + b.candidates.length + ' 个</span><span>待办 ' + b.items.length + ' 条</span></div>' +
             '<div class="wf-foot"><span class="muted">' + (room ? '已绑定：' + esc(roomLabel || '供应商群') : '尚未确认目标群') +
             (b.status === 'ready_for_upload' ? ' · <b style="color:#175cd3">✅ 已完成，等待上传</b>'
               : b.status === 'uploaded' ? ' · <b style="color:#067647">📦 已归档，待运营审核</b>'
@@ -1189,6 +1455,7 @@
         }).join("") + '</div>' : emptyBox("🧭", "当前没有可进入工作流的批次。新的内部批次或私聊信息进入后会自动出现在这里。"));
 
       // AI 已审核资料面板：放在所有批次卡片下面，展示已经拿到的全部资料
+      showCollectorStatus($("workflow-collector-status"));
       var matBox = document.createElement("div");
       matBox.id = "wf-materials";
       matBox.style.marginTop = "22px";
@@ -1212,29 +1479,22 @@
         document.querySelectorAll("[data-wf-card]").forEach(function (card) {
           card.hidden = !!bid && card.dataset.wfCard !== bid;
         });
-        // 按钮不再禁用：之前「全部批次」时整排灰掉，新用户会误以为功能没做。
-        // 现在始终可点，未选具体批次时点按钮给出明确提示。
-        ["wf-edit-all", "wf-copy-all", "wf-dev-copy"].forEach(function (id) {
-          if ($(id)) $(id).disabled = false;
+        ["wf-copy-all", "wf-dev-copy"].forEach(function (id) {
+          if ($(id)) { $(id).disabled = !bid; $(id).title = bid ? "" : "请先选择批次"; }
         });
-        var hint = $("wf-toolbar-hint");
-        if (hint) {
-          hint.textContent = bid ? "" : "先在右侧下拉选择具体批次，下面四个操作按钮才作用于该批次";
-        }
         // 下拉换了批次：资料面板跟着换（只显示当前批次）
         if (typeof renderMaterialsPanel === "function") renderMaterialsPanel();
       }
       // 默认选中第一个有未完成待办的批次（batches 已按 open 优先排序），
       // 一进页面按钮就是可用状态，而不是整排灰。
-      if (batches.some(function (b) { return b.id === state.workflowBatch; })) {
+      if (visibleBatches.some(function (b) { return b.id === state.workflowBatch; })) {
         wfSelect.value = state.workflowBatch;
-      } else if (batches.length) {
-        wfSelect.value = batches[0].id;
+      } else if (visibleBatches.length) {
+        wfSelect.value = visibleBatches[0].id;
       }
       filterBatches();
       wfSelect.addEventListener("change", filterBatches);
-      $("wf-copy-all").addEventListener("click", function () { batchSummaryAction(selectedWorkflowBatch(), false); });
-      $("wf-edit-all").addEventListener("click", function () { batchSummaryAction(selectedWorkflowBatch(), true); });
+      $("wf-copy-all").addEventListener("click", function () { batchSummaryAction(selectedWorkflowBatch()); });
       var wfDev = $("wf-dev-copy");
       if (wfDev) wfDev.addEventListener("click", function () {
         var b = selectedWorkflowBatch();
@@ -1276,37 +1536,67 @@
 
   function openWorkflowBatch(batch, aliases, groups) {
     var overlay = document.createElement("div");
-    overlay.style.cssText = "position:fixed;inset:0;background:rgba(16,24,40,.55);z-index:1000;display:flex;align-items:flex-start;justify-content:center;padding:28px 20px;overflow:auto";
+    overlay.className = "batch-overlay";
+    overlay.setAttribute("role", "dialog");
+    overlay.setAttribute("aria-modal", "true");
+    overlay.setAttribute("aria-label", "批次详情 " + batch.id);
     var aliasHit = (aliases || []).filter(function (a) {
       return String(a.supplier_code || "").toUpperCase() === String(batch.code || "").toUpperCase();
     })[0] || {};
     var initialName = aliasHit.supplier_name || "";
-    var candidates = (batch.candidates || []).map(function (g) {
+    var canManageGroup = ["admin","data"].includes(state.user.role);
+    var candidateList = batch.candidates || [];
+    var candidates = candidateList.map(function (g) {
       var label = g.display_name || g.group_name || g.supplier_name || g.roomid;
       var autoRegistered = String(g.source || "") === "wecom-member" || String(g.source || "") === "wecom-api";
       var groupAction = autoRegistered
-        ? '<span class="tag ok">后台已自动录入</span>'
-        : '<button class="btn primary small" data-wf-bind="' + esc(g.roomid) + '">确认这个群</button>';
-      return '<div style="display:flex;justify-content:space-between;gap:10px;align-items:center;padding:10px 0;border-bottom:1px solid #eef0f4"><div><b>' + esc(label) + '</b><div class="muted" style="font-size:12px">未完成待办：' + esc(g.open_count || 0) + '</div></div>' + groupAction + '</div>';
-    }).join("") || '<div class="muted">暂无高置信度候选群。请先在企业微信加入供应商群，或等待群名称/供应商信息补齐。</div>';
-    var todos = renderTodos(batch.items || [], true);
-    overlay.innerHTML = '<div style="background:#fff;border-radius:16px;width:100%;max-width:860px;box-shadow:0 20px 60px rgba(0,0,0,.28);overflow:hidden">' +
-      '<div style="padding:18px 22px;border-bottom:1px solid #eef0f4;display:flex;justify-content:space-between;gap:12px;align-items:flex-start"><div><div style="font-size:18px;font-weight:700">' + esc(batch.id) + '</div><div class="muted" style="margin-top:4px">供应商缩写：' + esc(batch.code) + ' · 当前阶段：' + esc(batch.stage.label) + '</div></div><button id="wf-close" class="btn small">← 返回批次列表</button></div>' +
-      '<div class="workflow-detail-grid">' +
-      (state.user.role === "operations" ? "" : '<section><h3>来源私聊</h3><div style="font-size:12px;color:#667085;margin-bottom:8px">由数据人员根据自己的私聊确认三项信息，保存后系统才推荐供应商群。</div>' +
-      '<div style="background:#f8fafc;border:1px solid #e4e7ec;border-radius:10px;padding:10px 12px;margin-bottom:10px">' +
-      '<label style="display:block;font-size:12px;color:#475467;margin-bottom:4px">供应商缩写</label><input id="wf-supplier-code" value="' + esc(batch.code || "") + '" style="width:100%;padding:8px 9px;border:1px solid #d0d5dd;border-radius:7px;margin-bottom:7px">' +
-      '<label style="display:block;font-size:12px;color:#475467;margin-bottom:4px">供应商中文全称</label><input id="wf-supplier-name" value="' + esc(initialName) + '" placeholder="填写数据私聊确认的中文全称" style="width:100%;padding:8px 9px;border:1px solid #d0d5dd;border-radius:7px;margin-bottom:7px">' +
-      '<label style="display:block;font-size:12px;color:#475467;margin-bottom:4px">批次编号</label><input id="wf-batch-id" value="' + esc(batch.id || "") + '" style="width:100%;padding:8px 9px;border:1px solid #d0d5dd;border-radius:7px;margin-bottom:8px">' +
-      '<button id="wf-intake-save" class="btn primary small">保存私聊信息并继续找群</button></div>' + '</section>' +
-      '<section><h3>供应商群候选</h3><div style="font-size:12px;color:#667085;margin-bottom:5px">仅显示系统根据代码、名称和群档案推荐的候选，确认后才绑定。</div>' + candidates + '</section>') +
-      '<section style="grid-column:1/-1"><h3>当前待审核模板与事项</h3><div style="font-size:12px;color:#667085;margin-bottom:5px">这里只生成并复制模板，不自动发送。</div>' + '<div id="wf-todo-list">' + todos + '</div></section>' +
-      (state.user.role === "data" ? '<section class="wf-delivery"><h3>网盘交付</h3><div id="wf-delivery-status" aria-live="polite">读取上传状态…</div></section>' : '') + '</div></div>';
+        ? '<span class="tag ok">已自动录入</span>'
+        : canManageGroup ? '<button type="button" class="btn small" data-wf-bind="' + esc(g.roomid) + '">确认绑定</button>' : '';
+      return '<li class="batch-match"><div><strong>' + esc(label) + '</strong><small>待办 ' +
+        esc(g.open_count || 0) + ' 条</small></div>' + groupAction + '</li>';
+    }).join("");
+    var items = batch.items || [];
+    var matches = candidates ? '<ul class="batch-matches">' + candidates + '</ul>' :
+      '<p class="batch-note">暂无匹配。可以先补齐供应商信息，或在企业微信加入对应群。</p>';
+    var inputMode = canManageGroup ? ' required' : ' readonly';
+    var picker = canManageGroup ? '<details class="batch-group-picker"><summary>从已归档群中选择</summary>' +
+      '<label>搜索供应商群<input type="search" placeholder="输入群名、供应商名称或编号"></label>' +
+      '<label>目标供应商群<select aria-describedby="wf-selected-group"></select></label>' +
+      '<p class="batch-note" id="wf-selected-group" role="status"></p><button type="button" class="btn small" disabled>确认绑定所选群</button></details>' : '';
+    var intake = '<section class="batch-section"><h3>来源私聊</h3>' +
+      '<form id="wf-intake" class="batch-intake"><div class="batch-fields">' +
+      '<label>供应商缩写<input' + inputMode + ' id="wf-supplier-code" value="' + esc(batch.code || "") + '"></label>' +
+      '<label>供应商中文全称<input' + inputMode + ' id="wf-supplier-name" value="' + esc(initialName) + '" placeholder="' +
+      (canManageGroup ? '填写私聊确认的全称' : '未登记') + '"></label>' +
+      '<label>批次编号<input' + inputMode + ' id="wf-batch-id" value="' + esc(batch.id || "") + '"></label></div>' +
+      (canManageGroup ? '<button id="wf-intake-save" class="btn small" type="submit">保存并匹配供应商群</button>' : '') + '</form></section>' +
+      '<section class="batch-section batch-summary-row"><h3>候选供应商群</h3><div>' + matches + picker + '</div></section>';
+    var todos = items.length ? renderTodos(items, true) : '<p class="batch-note">暂无待办事项。</p>';
+    overlay.innerHTML = '<article class="batch-sheet"><header class="batch-head">' +
+      '<div class="batch-heading"><p>批次详情</p><h2>' + esc(batch.id) + '</h2>' +
+      '<div class="batch-identity"><span>供应商 ' + esc(batch.code || "未确认") + '</span><span>' +
+      esc(batch.stage.label) + '</span></div></div><button type="button" class="batch-back" id="wf-close">返回列表</button></header>' +
+      '<div class="batch-body"><div class="batch-command-bar"><div class="batch-commands" role="group" aria-label="批次操作">' +
+      '<button type="button" id="wf-upload" class="btn primary">' + (["data","admin"].includes(state.user.role) ? '上传网盘' : '查看网盘交付') + '</button>' +
+      '<button type="button" class="btn" id="wf-detail-report">查看完成汇报</button>' +
+      '<button type="button" class="btn" id="wf-detail-questions">复制全部追问</button></div>' +
+      '<p class="batch-receipt" id="wf-delivery-status" aria-live="polite">读取上传回执…</p></div>' +
+      (state.user.role === "operations" ? "" : intake) +
+      '<section class="batch-section' + (items.length ? '' : ' batch-summary-row') + '"><h3>批次事项</h3><div id="wf-todo-list">' +
+      todos + '</div></section></div></article>';
     document.body.appendChild(overlay);
+    overlay.querySelector("#wf-close").focus();
+    overlay.querySelector("#wf-detail-report").onclick = function () { showFinishReport(batch.id); };
+    overlay.querySelector("#wf-detail-questions").onclick = function () { showEvidencePanel(batch.id, "questions"); };
+    overlay.addEventListener("keydown", function (event) {
+      if (event.key === "Escape") { event.preventDefault(); overlay.remove(); }
+    });
     overlay.querySelector("#wf-close").addEventListener("click", function () { overlay.remove(); });
     overlay.addEventListener("click", function (e) { if (e.target === overlay) overlay.remove(); });
     var intakeSave = overlay.querySelector("#wf-intake-save");
-    if (intakeSave) intakeSave.addEventListener("click", function () {
+    if (intakeSave) overlay.querySelector("#wf-intake").addEventListener("submit", function (event) {
+      event.preventDefault();
+      if (intakeSave.disabled) return;
       var code = (overlay.querySelector("#wf-supplier-code").value || "").trim();
       var name = (overlay.querySelector("#wf-supplier-name").value || "").trim();
       var bid = (overlay.querySelector("#wf-batch-id").value || "").trim();
@@ -1320,43 +1610,76 @@
           pageWorkflow();
         } else {
           intakeSave.disabled = false;
-          intakeSave.textContent = "保存私聊信息并继续找群";
+          intakeSave.textContent = "保存并匹配供应商群";
           toast((r.body && r.body.error) || "保存失败", true);
         }
       }).catch(function () {
         intakeSave.disabled = false;
-        intakeSave.textContent = "保存私聊信息并继续找群";
+        intakeSave.textContent = "保存并匹配供应商群";
         toast("保存失败", true);
       });
     });
+    async function bindGroup(roomid, button, status) {
+      button.disabled = true;
+      try {
+        var response = await post("/api/batch/bind_group", {batch_id:batch.id, roomid:roomid});
+        if (!response.body.ok) throw new Error(response.body.error || "群绑定失败");
+        toast("已确认本批供应商群");
+        overlay.remove();
+        pageWorkflow();
+      } catch (err) {
+        button.disabled = false;
+        if (status) status.textContent = err.message || "群绑定失败";
+        else toast(err.message || "群绑定失败", true);
+      }
+    }
     overlay.querySelectorAll("[data-wf-bind]").forEach(function (button) {
       button.addEventListener("click", function () {
-        post("/api/batch/bind_group", { batch_id: batch.id, roomid: button.getAttribute("data-wf-bind") }).then(function (r) {
-          if (r.body && r.body.ok) { toast("已确认供应商群，正在重新生成流程"); overlay.remove(); pageWorkflow(); }
-          else toast((r.body && r.body.error) || "群绑定失败", true);
-        });
+        bindGroup(button.dataset.wfBind, button);
       });
     });
+    var groupPicker = overlay.querySelector(".batch-group-picker");
+    if (groupPicker) {
+      var search = groupPicker.querySelector("input"), select = groupPicker.querySelector("select");
+      var bind = groupPicker.querySelector("button"), selectedGroup = groupPicker.querySelector("[role=status]");
+      function matchingGroups() {
+        var query = search.value.trim().toLowerCase();
+        select.replaceChildren(new Option("选择需要绑定的群", ""));
+        (groups || []).filter(function (g) {
+          var names = [g.display_name,g.group_name,g.supplier_code,g.supplier_name,g.roomid];
+          return !!g.roomid && names.join(" ").toLowerCase().includes(query);
+        }).forEach(function (g) {
+          var name = g.display_name || g.group_name || g.supplier_name || g.roomid;
+          select.add(new Option(name + (g.supplier_code ? " · " + g.supplier_code : "") + " · " + g.roomid, g.roomid));
+        });
+        var count = select.options.length - 1;
+        selectedGroup.textContent = count ? "匹配到 " + count + " 个群" : "没有符合条件的已归档群。";
+        bind.disabled = true;
+      }
+      matchingGroups();
+      search.oninput = matchingGroups;
+      select.onchange = function () {
+        bind.disabled = !select.value;
+        selectedGroup.textContent = select.value ? "将绑定至 " + select.selectedOptions[0].text : "请先选择目标群。";
+      };
+      bind.onclick = async function () {
+        if (!select.value || bind.disabled) return;
+        select.disabled = search.disabled = true;
+        await bindGroup(select.value, bind, selectedGroup);
+        select.disabled = search.disabled = false;
+      };
+    }
     var delivery = overlay.querySelector("#wf-delivery-status");
     if (delivery) {
       var refreshDelivery = async function () {
         try {
-          var result = await api("/api/batch/archive?batch_id=" + encodeURIComponent(batch.id));
+          var result = await api("/api/netdisk/upload/receipt?batch_id=" + encodeURIComponent(batch.id), {cache:"no-store"});
           if (!result.body.ok) throw new Error();
-          var archive = result.body.archive || {};
-          delivery.textContent = archive.status === "uploaded" ? "已上传，交由运营复核" :
-            archive.status === "requested" ? "已申请上传，等待执行结果" : (archive.note || "尚未上传");
-          if (result.body.review && result.body.review.decision === "approved") delivery.textContent = "运营已检查通过";
-          if (archive.status === "uploaded" || archive.status === "requested") return;
-          var upload = document.createElement("button");
-          upload.className = "btn small primary";
-          upload.textContent = "上传网盘";
-          delivery.appendChild(upload);
-          upload.addEventListener("click", function () {
-            showNamingPreview(batch.id, "", upload, refreshDelivery);
-          });
-        } catch (_) { delivery.textContent = "暂时无法读取上传状态"; }
+          delivery.textContent = receiptText(result.body.receipt);
+        } catch (_) { delivery.textContent = "暂时无法读取上传回执"; }
       };
+      var upload = overlay.querySelector("#wf-upload");
+      upload.onclick = function () { showNamingPreview(batch.id, "", upload, refreshDelivery); };
       refreshDelivery();
     }
     bindTodoActions(overlay.querySelector("#wf-todo-list"), batch.items, function () { overlay.remove(); pageWorkflow(); });
@@ -1604,27 +1927,11 @@
           }).join("")
         : '<div class="muted" style="padding:6px 0;font-size:12.5px">还没有记录</div>';
 
-      var ov = document.createElement("div");
-      ov.style.cssText = "position:fixed;inset:0;background:rgba(15,23,42,.45);display:flex;"
-        + "align-items:center;justify-content:center;z-index:70;padding:20px";
-      ov.innerHTML = '<div style="background:#fff;border-radius:14px;width:100%;max-width:700px;'
-        + 'max-height:86vh;display:flex;flex-direction:column;overflow:hidden">'
-        + '<div style="padding:16px 20px;border-bottom:1px solid #eef0f4">'
-        + '<div style="font-size:15px;font-weight:500">供应商缩写 ↔ 中文名称（待确认样例）</div>'
-        + '<div style="font-size:12.5px;color:#667085;margin-top:4px">'
-        + '下面显示的是当前识别到的样例缩写，不会自动填名称。先复制模版私聊开发，拿到真实中文全称后再保存；保存后系统会按供应商代码/名称匹配对应群并重新生成流程。</div></div>'
-        + '<div style="flex:1;overflow-y:auto;padding:16px 20px">'
-        + '<div style="font-size:13px;font-weight:500;margin-bottom:6px">待确认样例（'
-        + missing.length + '）</div>' + rows
-        + '<div style="font-size:13px;font-weight:500;margin:18px 0 6px">已确认（'
-        + known.length + '）</div>' + knownHtml
-        + '</div>'
-        + '<div style="padding:12px 20px;border-top:1px solid #eef0f4;display:flex;justify-content:flex-end">'
-        + '<button id="alias-close" class="btn small">← 返回</button></div></div>';
-      document.body.appendChild(ov);
-      ov.querySelector("#alias-close").addEventListener("click", function () { ov.remove(); });
-      ov.addEventListener("click", function (e) { if (e.target === ov) ov.remove(); });
-
+      var panel = workDialog("核实供应商缩写", "供应商名单");
+      var ov = panel.node;
+      panel.body.innerHTML = '<p class="work-lede">获取开发确认的中文全称后保存。</p>' +
+        '<h3>待核实</h3>' + rows + '<details class="evidence-details"><summary>已登记（' +
+        known.length + '）</summary>' + knownHtml + '</details>';
       Array.prototype.forEach.call(ov.querySelectorAll(".alias-row"), function (row) {
         var code = row.getAttribute("data-code");
         var bid = row.getAttribute("data-batch");
@@ -1647,202 +1954,6 @@
         });
       });
     }).catch(function () { toast("读取失败"); });
-  }
-
-  // 整理完成汇报：学内部群里的写法（分销类型，供应商代码，类目新增N款SKU，
-  // 批次编号 + 逐条备注 + 网盘路径），生成一段人工复制发群的文字。
-  function showFinishReport(batchId) {
-    api("/api/report/finish?batch_id=" + encodeURIComponent(batchId)).then(function (res) {
-      var b = res.body || {};
-      if (!b.ok) { toast(b.error || "生成失败"); return; }
-      var ov = document.createElement("div");
-      ov.style.cssText = "position:fixed;inset:0;background:rgba(15,23,42,.45);display:flex;"
-        + "align-items:center;justify-content:center;z-index:70;padding:20px";
-      ov.innerHTML = '<div style="background:#fff;border-radius:14px;width:100%;max-width:660px;'
-        + 'max-height:86vh;display:flex;flex-direction:column;overflow:hidden">'
-        + '<div style="padding:16px 20px;border-bottom:1px solid #eef0f4">'
-        + '<div style="font-size:15px;font-weight:500">整理完成汇报 · ' + esc(batchId) + '</div>'
-        + '<div style="font-size:12.5px;color:#667085;margin-top:4px">'
-        + '每次生成都实时学「资料整理群 / 运营部-后端」最新完成汇报的写法，备注取本批次群聊与私聊；'
-        + '复制后到企微发群，缺数据的条目不写，不会凭空补</div>'
-        + (b.format && b.format.latest_head
-            ? '<div style="font-size:12px;color:#0369a1;margin-top:5px">格式来源：最近 '
-              + esc(String(b.format.samples || 0)) + ' 条历史汇报，最新样例「'
-              + esc(String(b.format.latest_head || "")) + '」</div>' : "")
-        + '</div>'
-        + '<div style="flex:1;overflow-y:auto;padding:16px 20px">'
-        + '<textarea id="fr-text" readonly rows="12" style="width:100%;padding:10px 12px;border:1px solid '
-        + '#e6eaf2;border-radius:8px;font-size:12.5px;line-height:1.75;resize:vertical">'
-        + esc(b.text || "") + "</textarea>"
-        + (b.warnings && b.warnings.length
-            ? '<div style="margin-top:8px;font-size:12px;color:#b45309">⚠ '
-              + esc(b.warnings.join("；")) + "</div>" : "")
-        + (b.images && b.images.length
-            ? '<div style="margin-top:8px;font-size:12px;color:#475467">配图 ' + b.images.length
-              + " 张（奥塔表图片字段）</div>" : "")
-        + '</div>'
-        + '<div style="padding:12px 20px;border-top:1px solid #eef0f4;display:flex;gap:10px;'
-        + 'justify-content:flex-end">'
-        + '<button id="fr-close" class="btn small">← 返回</button>'
-        + '<button id="fr-edit" class="btn edit-template small">修改模板</button><button id="fr-copy" class="btn copy-template small">📋 复制</button></div></div>';
-      document.body.appendChild(ov);
-      ov.querySelector("#fr-edit").addEventListener("click", function () { var editor = ov.querySelector("#fr-text"); editor.readOnly = false; editor.focus(); });
-      ov.querySelector("#fr-close").addEventListener("click", function () { ov.remove(); });
-      ov.addEventListener("click", function (e) { if (e.target === ov) ov.remove(); });
-      ov.querySelector("#fr-copy").addEventListener("click", function () {
-        var t = ov.querySelector("#fr-text").value || "";
-        var done = function () { toast("已复制，去企微发群"); };
-        if (navigator.clipboard && navigator.clipboard.writeText) {
-          navigator.clipboard.writeText(t).then(done).catch(function () { fallbackCopy(t); done(); });
-        } else { fallbackCopy(t); done(); }
-      });
-    }).catch(function () { toast("生成失败"); });
-  }
-
-  // 发确认模版给开发：内容按当前批次填好，复制后由人私聊发给开发。
-  // 不做应用推送——发送方会显示成应用名，跟 01 本人发的效果差太多，人工发更自然。
-  function showAppMsgDialog(batchId, roomid) {
-    api("/api/app_msg/preview?batch_id=" + encodeURIComponent(batchId)).then(function (res) {
-      if (!res.body || !res.body.ok) { toast("生成模版失败"); return; }
-      var ov = document.createElement("div");
-      ov.style.cssText = "position:fixed;inset:0;background:rgba(15,23,42,.45);display:flex;"
-        + "align-items:center;justify-content:center;z-index:70;padding:20px";
-      ov.innerHTML = '<div style="background:#fff;border-radius:14px;width:100%;max-width:620px;'
-        + 'max-height:86vh;display:flex;flex-direction:column;overflow:hidden">'
-        + '<div style="padding:16px 20px;border-bottom:1px solid #eef0f4">'
-        + '<div style="font-size:15px;font-weight:500">发确认模版给开发</div>'
-        + '<div style="font-size:12.5px;color:#667085;margin-top:4px">'
-        + '复制后到企微里私聊发给开发。内容已按当前批次填好，可以直接用。</div></div>'
-        + '<div style="flex:1;overflow-y:auto;padding:16px 20px">'
-        + (res.body.distribution ? "" :
-            '<div style="display:flex;align-items:center;gap:8px;margin-bottom:10px;padding:9px 11px;'
-            + 'background:#fffbeb;border:1px solid #fde68a;border-radius:8px;font-size:12.5px">'
-            + '<span style="color:#92400e">资料整理群没找到这个批次的分销类型，请补录：</span>'
-            + '<select id="am-dist" style="padding:5px 8px;border:1px solid #e6eaf2;border-radius:6px;font-size:12.5px">'
-            + '<option value="">请选择</option><option value="一部分销">一部分销</option>'
-            + '<option value="二部分销">二部分销</option></select>'
-            + '<button id="am-dist-save" class="btn small">保存</button>'
-            + '<span id="am-dist-msg" style="font-size:12px"></span></div>')
-        + '<textarea id="am-text" readonly rows="10" style="width:100%;padding:10px 12px;border:1px solid #e6eaf2;'
-        + 'border-radius:8px;font-size:12.5px;line-height:1.7;resize:vertical">'
-        + esc(res.body.content || "") + "</textarea></div>"
-        + '<div style="padding:12px 20px;border-top:1px solid #eef0f4;display:flex;gap:10px;justify-content:flex-end">'
-        + '<button id="am-cancel" class="btn small">← 返回</button>'
-        + '<button id="am-edit" class="btn edit-template small">修改模板</button><button id="am-copy" class="btn copy-template small">📋 复制模板</button></div></div>';
-      document.body.appendChild(ov);
-      var distSave = ov.querySelector("#am-dist-save");
-      if (distSave) distSave.addEventListener("click", function () {
-        var sel = ov.querySelector("#am-dist");
-        var msg = ov.querySelector("#am-dist-msg");
-        var val = sel.value;
-        if (!val) { msg.textContent = "先选一部还是二部"; msg.style.color = "#b45309"; return; }
-        post("/api/batch/distribution", { batch_id: batchId, distribution: val }).then(function (r) {
-          if (r.body && r.body.ok) {
-            msg.textContent = "已保存，重新打开即按新值生成";
-            msg.style.color = "#067647";
-            setTimeout(function () { ov.remove(); showAppMsgDialog(batchId, roomid); }, 600);
-          } else { msg.textContent = (r.body && r.body.error) || "保存失败"; msg.style.color = "#b91c1c"; }
-        });
-      });
-      ov.querySelector("#am-edit").addEventListener("click", function () { var editor = ov.querySelector("#am-text"); editor.readOnly = false; editor.focus(); });
-      ov.querySelector("#am-cancel").addEventListener("click", function () { ov.remove(); });
-      ov.addEventListener("click", function (e) { if (e.target === ov) ov.remove(); });
-      ov.querySelector("#am-copy").addEventListener("click", function () {
-        var text = ov.querySelector("#am-text").value || "";
-        if (navigator.clipboard && navigator.clipboard.writeText) {
-          navigator.clipboard.writeText(text).then(function () {
-            toast("已复制，去企微私聊发给开发");
-          }).catch(function () {
-            fallbackCopy(text);
-            toast("已复制，去企微私聊发给开发");
-          });
-        } else {
-          fallbackCopy(text);
-          toast("已复制，去企微私聊发给开发");
-        }
-      });
-    }).catch(function () { toast("生成模版失败"); });
-  }
-
-  // 上传前预览命名结果：文件名一旦传错，运营按名字找图就会找错，先让人看一眼
-  function showNamingPreview(batchId, roomid, triggerBtn, onRequested) {
-    triggerBtn.disabled = true;
-    triggerBtn.textContent = "读取文件…";
-    api("/api/batch/naming?batch_id=" + encodeURIComponent(batchId)).then(function (res) {
-      triggerBtn.disabled = false;
-      triggerBtn.textContent = "⬆ 开始上传网盘";
-      var items = (res.body && res.body.items) || [];
-      if (!items.length) {
-        toast("没有可上传的文件");
-        return;
-      }
-      var groups = {};
-      items.forEach(function (it) {
-        var g = it.role === "image" ? "图片"
-          : it.role === "manual" ? "说明书"
-          : it.role === "certification" ? "认证"
-          : it.role === "video" ? "视频" : "文档";
-        (groups[g] = groups[g] || []).push(it);
-      });
-
-      var ov = document.createElement("div");
-      ov.style.cssText = "position:fixed;inset:0;background:rgba(15,23,42,.45);display:flex;"
-        + "align-items:center;justify-content:center;z-index:70;padding:20px";
-      var rowsHtml = Object.keys(groups).map(function (g) {
-        return '<div style="margin-bottom:14px">'
-          + '<div style="font-size:12.5px;font-weight:500;margin-bottom:6px">' + g
-          + '（' + groups[g].length + '）</div>'
-          + groups[g].map(function (it) {
-              return '<div style="display:flex;gap:8px;font-size:12px;padding:3px 0;border-bottom:1px solid #f1f5f9">'
-                + '<span style="flex:1;color:#94a3b8;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">'
-                + esc(String(it.source_file).slice(0, 40)) + "</span>"
-                + '<span style="color:#cbd5e1">→</span>'
-                + '<span style="flex:1;color:#0f172a;font-weight:500">' + esc(it.target_name) + "</span>"
-                + "</div>";
-            }).join("")
-          + "</div>";
-      }).join("");
-
-      ov.innerHTML = '<div style="background:#fff;border-radius:14px;width:100%;max-width:680px;'
-        + 'max-height:86vh;display:flex;flex-direction:column;overflow:hidden">'
-        + '<div style="padding:16px 20px;border-bottom:1px solid #eef0f4">'
-        + '<div style="font-size:15px;font-weight:500">上传前确认文件名</div>'
-        + '<div style="font-size:12.5px;color:#667085;margin-top:4px">共 ' + items.length
-        + ' 个文件。确认后通知内网机器上传，传完状态自动变绿。</div></div>'
-        + '<div style="flex:1;overflow-y:auto;padding:16px 20px" id="np-body">' + rowsHtml + "</div>"
-        + '<div style="padding:12px 20px;border-top:1px solid #eef0f4;display:flex;gap:10px;justify-content:flex-end">'
-        + '<button id="np-cancel" class="btn small">取消</button>'
-        + '<button id="np-ok" class="btn primary small">确认上传</button></div></div>';
-      document.body.appendChild(ov);
-      ov.querySelector("#np-cancel").addEventListener("click", function () { ov.remove(); });
-      ov.addEventListener("click", function (e) { if (e.target === ov) ov.remove(); });
-
-      ov.style.zIndex = "1150";
-      ov.querySelector("#np-ok").addEventListener("click", function () {
-        var btn = ov.querySelector("#np-ok");
-        btn.disabled = true;
-        btn.textContent = "发起中…";
-        post("/api/batch/archive", { batch_id: batchId, status: "requested" })
-          .then(function (r) {
-            ov.remove();
-            if (r.body && r.body.ok) {
-              toast("已通知内网机器上传，传完自动变绿");
-              if (onRequested) onRequested(); else pageGroupDetail(roomid);
-            } else {
-              toast(r.body.error || "发起失败", true);
-            }
-          })
-          .catch(function () {
-            btn.disabled = false;
-            btn.textContent = "确认上传";
-            toast("网络错误");
-          });
-      });
-    }).catch(function () {
-      triggerBtn.disabled = false;
-      triggerBtn.textContent = "⬆ 开始上传网盘";
-      toast("读取命名结果失败");
-    });
   }
 
   function pageGroupDetail(roomid) {
@@ -1889,7 +2000,7 @@
         arcTip.innerHTML =
           '<span class="muted" style="margin-right:6px">交付状态</span>' +
           chip(upDone ? "done" : upDoing ? "doing" : "pending",
-               upDoing ? "网盘上传中" : "网盘归档") +
+               upDoing ? "历史归档申请" : "历史归档") +
           '<span style="width:6px;display:inline-block"></span>' +
           chip(kdDone ? "done" : "pending", "六表写入") +
           (arc.updated_at
@@ -1934,64 +2045,17 @@
         }
       }
 
-      // 追问草稿：汇总一份 + 每条待办一句，复制后到企微群发出
-      var batchId = (items[0] && items[0].batch_id) || "";
-      if (batchId) {
-        api("/api/batch/drafts?batch_id=" + encodeURIComponent(batchId)).then(function (r) {
-          var d = (r.body && r.body.ok) ? r.body : {};
-          var rows = d.items || [];
-          var box = $("draft-box");
-          if (!box) return;
-          if (!rows.length) return;
-
-          function copyText(text, onDone) {
-            if (navigator.clipboard && navigator.clipboard.writeText) {
-              navigator.clipboard.writeText(text).then(onDone).catch(function () { fallbackCopy(text); onDone(); });
-            } else { fallbackCopy(text); onDone(); }
-          }
-
-          box.innerHTML =
-            '<div style="background:#f0f9ff;border:1px solid #bae6fd;border-radius:12px;padding:14px 16px;margin-bottom:14px">' +
-            '<div style="font-size:13.5px;font-weight:600;margin-bottom:6px">💬 本轮追问草稿</div>' +
-            '<div style="font-size:12px;color:#0369a1;margin-bottom:8px">复制后到企微群发出。对方回复后系统会据此生成下一句追问。</div>' +
-            (d.summary
-              ? '<pre style="white-space:pre-wrap;background:#fff;border:1px solid #e0f2fe;border-radius:8px;padding:10px 12px;font-size:12.5px;line-height:1.75;margin:0 0 8px">' +
-                esc(d.summary) + "</pre>"
-              : "") +
-            '<button id="edit-summary" class="btn small edit-template">✎ 修改模板</button> ' +
-            '<button id="copy-summary" class="btn small copy-template">📋 复制汇总模板</button>' +
-            '<div style="margin-top:12px;border-top:1px dashed #bae6fd;padding-top:10px">' +
-            '<div style="font-size:12.5px;font-weight:600;margin-bottom:8px">本批次待收集字段（统一复制上方模板；回复后系统按字段回填）</div>' +
-            rows.map(function (it) {
-              return '<div style="background:#fff;border-radius:8px;padding:8px 10px;border:1px solid #e0f2fe;margin-bottom:8px">' +
-                '<div style="font-size:12.5px;font-weight:600">' + esc(it.title) + "</div>" +
-                '<div style="font-size:12px;color:#334155;line-height:1.65;margin-top:2px">' + esc(it.draft) + "</div></div>";
-            }).join("") +
-            "</div></div>";
-
-          var sumBtn = box.querySelector("#copy-summary");
-          if (sumBtn) {
-            sumBtn.addEventListener("click", function () {
-              copyReviewedTemplate(d.summary || "", rows.map(function (it) { return Number(it.id); }), batchId, roomid, "supplier_group");
-            });
-          }
-          var editBtn = box.querySelector("#edit-summary");
-          if (editBtn) {
-            editBtn.addEventListener("click", function () {
-              showTemplateEditor("修改供应商群模板 · " + batchId, d.summary || "", function (content, close) {
-                post("/api/template/draft", {
-                  todo_id: 0, batch_id: batchId, roomid: roomid,
-                  target_type: "supplier_group", content: content
-                }).then(function (r) {
-                  if (!r.body || !r.body.ok) { toast((r.body && r.body.error) || "模板保存失败", true); return; }
-                  close();
-                  toast("批次模板已保存");
-                  pageGroupDetail(roomid);
-                }).catch(function () { toast("模板保存失败", true); });
-              });
-            });
-          }
-        }).catch(function () {});
+      var batchIds = Array.from(new Set(items.map(function (t) { return t.batch_id; }).filter(Boolean)));
+      var box = $("draft-box");
+      if (box && batchIds.length) {
+        box.innerHTML = '<section class="card group-questions"><h3>供应商追问</h3></section>';
+        batchIds.forEach(function (id) {
+          var button = document.createElement("button");
+          button.className = "btn small";
+          button.textContent = id + " · 复制全部追问";
+          button.onclick = function () { showEvidencePanel(id, "questions"); };
+          box.firstChild.appendChild(button);
+        });
       }
     }).catch(function () { toast("加载失败"); });
   }
@@ -2039,7 +2103,7 @@
   }
 
   function pageAllTodos() {
-    api("/api/todos?status=open&role=all").then(function (res) {
+    api("/api/todos?status=open&include_summaries=0&role=all").then(function (res) {
       var items = (res.body && res.body.items) || [];
       state.todos = items;
       var byRole = { developer: 0, operations: 0, data: 0 };
@@ -2737,7 +2801,7 @@
   var AUTO_PAGES = { workflow: 1, groups: 1, group: 1, messages: 1 };
 
   function hasOverlay() {
-    return Array.prototype.some.call(document.body.children, function (el) {
+    return !!document.querySelector("dialog[open], .batch-overlay") || Array.prototype.some.call(document.body.children, function (el) {
       return el.style.position === "fixed" && Number(el.style.zIndex) >= 50;
     }) || !!document.querySelector('div[style*="z-index:1000"], div[style*="z-index:60"], div[style*="z-index:50"]');
   }
@@ -2753,7 +2817,7 @@
     if (!isGroup && state.page === "workflow") {
       if (document.hidden || hasOverlay() || userIsBusy()) return;
       Promise.all([
-        api("/api/todos?status=open"),
+        api("/api/todos?status=open&include_summaries=0"),
         api("/api/batches").catch(function () { return { body: { batches: [] } }; })
       ]).then(function (all) {
         if (state.page !== "workflow") return;
@@ -2763,7 +2827,7 @@
           return [x.id, x.status, String(x.title || "").slice(0, 24), x.note ? 1 : 0].join("~");
         }).join(";") + "||" + bs.map(function (b) {
           return [b.batch_id, b.status || "", b.open_count || 0, b.distribution || ""].join("~");
-        }).join(";");
+        }).join(";") + "||" + String((all[0].body || {}).archive_seq || (all[1].body || {}).archive_seq || "");
         if (state.wfSig === sig) return;   // 一模一样：页面纹丝不动
         state.wfSig = sig;
         var wy = window.scrollY || document.documentElement.scrollTop || 0;
@@ -2785,7 +2849,7 @@
         : state.page === "groups"
           // 群列表本身也会变化（新群加入、群名/供应商标签更新），不能只看待办列表。
           ? "/api/groups"
-          : "/api/todos?status=open";
+          : "/api/todos?status=open&include_summaries=0";
 
     api(url).then(function (res) {
       var items = isGroup
@@ -2884,7 +2948,7 @@
   }, 10000);
 
   function load() {
-    return api("/api/todos?status=open").then(function (res) {
+    return api("/api/todos?status=open&include_summaries=0").then(function (res) {
       var c = (res.body && res.body.counts) || {};
       state.counts = {};
       Object.keys(c).forEach(function (k) { state.counts[k] = (c[k] && c[k].open) || 0; });

@@ -7,6 +7,7 @@ import sys
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from agent.live_archive import start_archive_index
 from agent.config import load_settings
 from agent.stock_snapshot import import_zero_stock
 from agent.team_app import TeamHandler, run
@@ -50,6 +51,7 @@ def main() -> None:
     store = Store(settings.data_home / "data" / "team.db")
     matched = import_zero_stock(store, settings.db_path, settings.reports_dir)
     print(f"已从本地结构化快照识别零库存：{len(matched)} 个批次。", flush=True)
+    start_archive_index(settings, store)
     run(settings, host="0.0.0.0", port=8790, handler_class=LocalTeamHandler)
 
 

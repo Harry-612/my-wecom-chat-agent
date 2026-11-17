@@ -27,3 +27,13 @@ USER 65532:65532
 EXPOSE 8790
 HEALTHCHECK --interval=20s --timeout=5s --start-period=15s CMD ["python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8790/api/client_version',timeout=3).read()"]
 CMD ["python", "-m", "scripts.local_team"]
+
+FROM python:3.13-slim AS collector
+WORKDIR /app
+ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
+RUN python -m pip install --no-cache-dir pyweworkfinance==1.1.0 "pycryptodome>=3.20"
+COPY agent/__init__.py agent/local_paths.py ./agent/
+COPY scripts/__init__.py scripts/collect_live.py ./scripts/
+COPY server_archive_sync.py ./
+USER 65532:65532
+CMD ["python", "-B", "-m", "scripts.collect_live"]
