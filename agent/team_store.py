@@ -881,7 +881,7 @@ class Store:
             return dict(row) if row else None
 
     def set_alias(self, supplier_code: str, supplier_name: str, *,
-                  source: str = "developer", note: str = "") -> None:
+                  source: str = "developer", note: str = "") -> str:
         """写入/更新缩写对照。同缩写出现不同名称时保留旧的、记 note，等人工决定。"""
         code = str(supplier_code or "").strip().upper()
         name = str(supplier_name or "").strip()
@@ -889,6 +889,7 @@ class Store:
             raise ValueError("缩写和名称都不能为空")
         ts = now()
         with self._conn() as conn:
+            conn.execute("BEGIN IMMEDIATE")
             old = conn.execute("SELECT supplier_name FROM supplier_aliases WHERE supplier_code=?",
                                (code,)).fetchone()
             if old and str(old["supplier_name"]) != name:
@@ -912,11 +913,56 @@ class Store:
                 "instr(upper(coalesce(group_name,'')), upper(?))>0",
                 (code, name, ts, code, code, name),
             )
+        return name
 
     def list_aliases(self) -> list[dict[str, Any]]:
         with self._conn() as conn:
             return [dict(r) for r in conn.execute(
                 "SELECT * FROM supplier_aliases ORDER BY supplier_code")]
+
+    def supplier_alias_directory(self) -> dict[str, list[dict[str, Any]]]:
+        with self._conn() as conn:
+            aliases = {r["supplier_code"].upper(): dict(r) for r in conn.execute(
+                "SELECT * FROM supplier_aliases ORDER BY supplier_code")}
+            batches = conn.execute("""
+                WITH batches(batch_id) AS (
+                    SELECT upper(trim(batch_id)) FROM batch_registry
+                    UNION SELECT upper(trim(batch_id)) FROM batch_intake
+                    UNION SELECT upper(trim(batch_id)) FROM todos WHERE status IN ('open','done')
+                )
+                SELECT b.batch_id, coalesce(nullif(i.supplier_code,''),r.supplier_code,'') AS code,
+                       i.supplier_name AS intake_name
+                FROM batches b
+                LEFT JOIN batch_registry r ON r.batch_id=b.batch_id COLLATE NOCASE
+                LEFT JOIN batch_intake i ON i.batch_id=b.batch_id COLLATE NOCASE
+                WHERE b.batch_id<>'' AND b.batch_id NOT LIKE 'UNASSIGNED%'
+                ORDER BY b.batch_id DESC
+            """).fetchall()
+        batch_ids: dict[str, list[str]] = {}
+        intake_names: dict[str, set[str]] = {}
+        for row in batches:
+            bid = row["batch_id"]
+            code = str(row["code"]).strip().upper()
+            if not code:
+                # Older tasks may predate the registry and only have a batch number.
+                match = re.fullmatch(r"([A-Z]{2,})\d[A-Z0-9_-]*", bid)
+                if not match:
+                    continue
+                code = match[1]
+            batch_ids.setdefault(code, []).append(bid)
+            if row["intake_name"]:
+                intake_names.setdefault(code, set()).add(row["intake_name"])
+        missing = []
+        for code, ids in sorted(batch_ids.items()):
+            names = intake_names.get(code, set())
+            if code not in aliases and len(names) == 1:
+                aliases[code] = {"supplier_code": code, "supplier_name": next(iter(names)),
+                                 "source": "batch_intake", "note": "批次已确认的供应商名称"}
+            if code in aliases:
+                aliases[code]["batch_ids"] = ids
+            else:
+                missing.append({"supplier_code": code, "batch_id": ids[0], "batch_ids": ids})
+        return {"aliases": [aliases[code] for code in sorted(aliases)], "missing": missing}
 
     def replace_kdocs_rows(self, batch_id: str, rows: list[dict[str, Any]]) -> int:
         """覆盖某批次的待写入行。每行是 {sku, fields: {字段名: 值}}。"""
@@ -1468,9 +1514,9 @@ class Store:
         sql += " ORDER BY batch_id, id"
         with self._conn() as conn:
             rows = conn.execute(sql, args).fetchall()
-        draft_rows = conn.execute(
-            "SELECT todo_id, target_type, content FROM template_drafts WHERE todo_id>0"
-        ).fetchall() if rows else []
+            draft_rows = conn.execute(
+                "SELECT todo_id, target_type, content FROM template_drafts WHERE todo_id>0"
+            ).fetchall() if rows else []
         draft_map = {(int(r["todo_id"]), str(r["target_type"])): str(r["content"] or "") for r in draft_rows}
         out = []
         for r in rows:

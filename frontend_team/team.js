@@ -900,27 +900,41 @@
     return evidence;
   }
 
-  async function showCollectorStatus(element) {
-    if (!element) return;
+  async function showCollectorStatus(...elements) {
+    elements = elements.filter(Boolean);
+    if (!elements.length) return;
     try {
       var response = await api("/api/collector/status", {cache:"no-store"});
       var record = response.body;
       if (!record.ok || !record.state) throw new Error();
-      var labels = {connected:"采集已连接", error:"采集异常", stale:"同步状态已过期", unconfigured:"尚未配置采集"};
-      var stamp = Number(record.checked_at), time = "";
-      if (Number.isFinite(stamp) && stamp > 0)
-        time = new Date(stamp * 1000).toLocaleString("zh-CN",{hour12:false});
-      element.className = "collector-status" + (record.state === "connected" ? "" : " needs-check");
-      element.textContent = (labels[record.state] || "采集状态未知") +
-        (record.code != null && record.state === "error" ? "（" + record.code + "）" : "") +
-        (time ? " · 检查于 " + time : "") +
-        (record.state !== "connected" ? "。仅能核对已同步资料；更新的群消息可能尚未收录。" : "");
-      if (record.message) element.title = record.message;
+      var labels = {connected:"采集已连接", partial:"消息已同步，附件待补", error:"采集异常", stale:"采集回执已过期", unconfigured:"尚无采集回执"};
+      function formatTime(stamp) {
+        return Number.isFinite(stamp) && stamp > 0 ? new Date(stamp * 1000).toLocaleString("zh-CN", {hour12:false}) : "";
+      }
+      var checked = formatTime(record.checked_at);
+      var lastSuccess = formatTime(record.last_success_at);
+      var retry = formatTime(record.next_retry_at);
+      var title = labels[record.state] || "采集状态未知";
+      if (record.code != null && (record.state === "error" || record.state === "partial")) title += "（" + record.code + "）";
+      var details = [title];
+      if (record.state !== "connected" && record.message) details.push(record.message);
+      if (checked) details.push("检查于 " + checked);
+      if (record.state !== "connected" && lastSuccess && lastSuccess !== checked) details.push("上次拉取成功于 " + lastSuccess);
+      if (retry && (record.state === "error" || record.state === "partial")) details.push("下次检查 " + retry);
+      elements.forEach(function (element) {
+        element.className = "collector-status" + (record.state === "connected" ? "" : " needs-check");
+        element.textContent = details.join(" · ");
+      });
     } catch (_) {
-      element.className = "collector-status needs-check";
-      element.textContent = "无法读取采集状态，当前仅能核对本地已有资料。";
+      elements.forEach(function (element) {
+        element.className = "collector-status needs-check";
+        element.textContent = "无法读取采集状态，当前仅能核对本地已有资料。";
+      });
     }
   }
+  setInterval(function () {
+    if (!document.hidden) showCollectorStatus(...document.querySelectorAll(".collector-status"));
+  }, 30000);
 
   async function writeCopy(text) {
     if (navigator.clipboard && navigator.clipboard.writeText) {
@@ -1503,7 +1517,7 @@
       });
       // 「复制完成汇报」按钮在每张批次卡片上（data-wf-report），顶部工具栏不再重复
       var wfAlias = $("wf-alias");
-      if (wfAlias) wfAlias.addEventListener("click", showAliasDialog);
+      if (wfAlias) wfAlias.addEventListener("click", function () { showAliasDialog(selectedWorkflowBatch()); });
 
       document.querySelectorAll("[data-wf-complete]").forEach(function (button) {
         button.addEventListener("click", function () {
@@ -1901,59 +1915,87 @@
 
   // 供应商缩写 ↔ 中文名称：开发在群里只发缩写（供应商：GBSUC），
   // 中文全称要私聊问；问到后存进名单，下次同缩写直接查，不再重复问。
-  function showAliasDialog() {
-    api("/api/supplier/aliases").then(function (res) {
-      var b = res.body || {};
-      if (!b.ok) { toast(b.error || "读取失败"); return; }
-      var missing = b.missing || [];
-      var known = b.aliases || [];
+  function showAliasDialog(batch) {
+    var panel = workDialog("核实供应商缩写", batch ? batch.id : "供应商名单");
+    var saved = false;
+    panel.node.addEventListener("close", function () {
+      if (saved && state.page === "workflow") pageWorkflow();
+    }, {once:true});
 
-      var rows = missing.map(function (m) {
-        return '<div class="alias-row" data-code="' + esc(m.supplier_code) + '" data-batch="'
-          + esc(m.batch_id) + '" style="display:flex;gap:8px;align-items:center;padding:9px 0;'
-          + 'border-bottom:1px solid #f2f4f7">'
-          + '<b style="width:96px;font-size:13px">' + esc(m.supplier_code) + '</b>'
-          + '<input class="alias-name" placeholder="开发答复的中文全称" style="flex:1;'
-          + 'padding:6px 9px;border:1px solid #e6eaf2;border-radius:6px;font-size:12.5px">'
-          + '<button class="btn small copy-template alias-ask">复制问开发模版</button>'
-          + '<button class="btn primary small alias-save">保存</button></div>';
-      }).join("") || '<div class="muted" style="padding:12px 0">没有待确认的缩写</div>';
+    function pendingRow(entry, batchId) {
+      var code = esc(entry.supplier_code);
+      return '<form class="alias-row" data-code="' + code + '" data-batch="' + esc(batchId) + '">' +
+        '<div><strong>' + code + '</strong><small>批次 ' + esc(batchId) + '</small></div>' +
+        '<label>供应商中文全称<input class="alias-name" required placeholder="填写已向开发核实的全称"></label>' +
+        '<div class="alias-actions"><button type="button" class="btn small alias-ask">复制核实问句</button>' +
+        '<button type="submit" class="btn primary small">保存全称</button></div>' +
+        '<span class="alias-result" role="status"></span></form>';
+    }
+    function knownRow(entry) {
+      return '<div class="alias-known"><strong>' + esc(entry.supplier_code) + '</strong><span>' +
+        esc(entry.supplier_name) + '</span>' + (entry.note ? '<small>' + esc(entry.note) + '</small>' : '') + '</div>';
+    }
 
-      var knownHtml = known.length
-        ? known.map(function (a) {
-            return '<div style="padding:5px 0;font-size:12.5px;color:#475467">'
-              + esc(a.supplier_code) + ' → ' + esc(a.supplier_name)
-              + (a.note ? ' <span class="muted">（' + esc(a.note) + '）</span>' : "") + "</div>";
-          }).join("")
-        : '<div class="muted" style="padding:6px 0;font-size:12.5px">还没有记录</div>';
-
-      var panel = workDialog("核实供应商缩写", "供应商名单");
-      var ov = panel.node;
-      panel.body.innerHTML = '<p class="work-lede">获取开发确认的中文全称后保存。</p>' +
-        '<h3>待核实</h3>' + rows + '<details class="evidence-details"><summary>已登记（' +
-        known.length + '）</summary>' + knownHtml + '</details>';
-      Array.prototype.forEach.call(ov.querySelectorAll(".alias-row"), function (row) {
-        var code = row.getAttribute("data-code");
-        var bid = row.getAttribute("data-batch");
-        row.querySelector(".alias-ask").addEventListener("click", function () {
-          showAppMsgDialog(bid, "");
-        });
-        row.querySelector(".alias-save").addEventListener("click", function () {
-          var input = row.querySelector(".alias-name");
-          var name = (input.value || "").trim();
-          if (!name) { toast("先填中文全称"); input.focus(); return; }
-          post("/api/supplier/alias", { supplier_code: code, supplier_name: name }).then(function (r) {
-            if (r.body && r.body.ok) {
-              toast("已记入名单：" + code + " → " + name);
-              ov.remove();
-              showAliasDialog();
-            } else {
-              toast((r.body && r.body.error) || "保存失败", true);
+    async function load(notice) {
+      panel.body.textContent = "正在读取供应商名单…";
+      try {
+        var res = await api("/api/supplier/aliases", {cache:"no-store"});
+        if (!res.body.ok) throw new Error(res.body.error || "暂时无法读取供应商名单");
+        if (!panel.node.open) return;
+        var missing = res.body.missing || [], known = res.body.aliases || [];
+        var matches = function (item) {
+          return Boolean(batch && (item.batch_ids || [item.batch_id]).includes(batch.id));
+        };
+        var currentKnown = known.find(matches);
+        var currentMissing = missing.find(matches);
+        var others = missing.filter(function (item) { return item !== currentMissing; });
+        var current = "";
+        if (batch) {
+          current = '<section><h3>当前批次</h3>' + (currentKnown ? knownRow(currentKnown) :
+            currentMissing ? pendingRow(currentMissing, batch.id) :
+            '<p class="work-note">暂未查到此批次的供应商缩写，请在批次详情中核对来源信息。</p>') + '</section>';
+        }
+        var pending = others.length ? others.map(function (item) { return pendingRow(item, item.batch_id); }).join("") :
+          '<p class="work-note">没有待核实的缩写。</p>';
+        panel.body.innerHTML = (notice ? '<p class="work-note" role="status">' + esc(notice) + '</p>' : '') +
+          current + (batch ? '<details class="evidence-details"><summary>其他待核实（' + others.length + '）</summary>' +
+          pending + '</details>' : '<section><h3>待核实</h3>' + pending + '</section>') +
+          '<details class="evidence-details"><summary>已登记（' + known.length + '）</summary>' +
+          (known.map(knownRow).join("") || '<p class="work-note">暂无登记。</p>') + '</details>';
+        panel.body.querySelectorAll(".alias-row").forEach(function (form) {
+          var code = form.dataset.code, batchId = form.dataset.batch;
+          var result = form.querySelector(".alias-result");
+          form.querySelector(".alias-ask").onclick = async function () {
+            var ok = await writeCopy("请确认批次 " + batchId + " 的供应商缩写 " + code + " 对应的中文全称。");
+            result.textContent = ok ? "已复制，可发给开发核实。" : "复制失败，请重新点击。";
+          };
+          form.onsubmit = async function (event) {
+            event.preventDefault();
+            var input = form.querySelector(".alias-name"), name = input.value.trim();
+            if (!name) { result.textContent = "请填写已核实的中文全称。"; input.focus(); return; }
+            var submit = form.querySelector('[type="submit"]');
+            submit.disabled = true;
+            result.textContent = "正在保存…";
+            try {
+              var response = await post("/api/supplier/alias", {supplier_code:code, supplier_name:name});
+              if (!response.body.ok) throw new Error(response.body.error || "保存失败");
+              saved = true;
+              if (panel.node.open) await load("已登记 " + code + " 对应的中文全称。");
+              else if (state.page === "workflow") pageWorkflow();
+            } catch (err) {
+              result.textContent = err.message || "保存失败，请重试。";
+              submit.disabled = false;
             }
-          }).catch(function () { toast("保存失败", true); });
+          };
         });
-      });
-    }).catch(function () { toast("读取失败"); });
+      } catch (err) {
+        if (!panel.node.open) return;
+        panel.body.innerHTML = '<p class="work-note" role="alert">' + esc(err.message || "暂时无法读取供应商名单") +
+          '</p><button type="button" class="btn alias-retry">重新读取</button>';
+        panel.body.querySelector(".alias-retry").onclick = function () { load(); };
+      }
+    }
+    load();
   }
 
   function pageGroupDetail(roomid) {

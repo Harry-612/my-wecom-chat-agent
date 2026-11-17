@@ -73,3 +73,20 @@ py -3.13 -m scripts.check_netdisk --legacy-root D:/ds --output D:/ds/my-wecom-ch
 采集器沿用本机存档的 `last_seq` 断点。成功后每分钟再拉一次，拉取失败后每三分钟重试。企微会话存档需要允许实际的出口 IP，接收容器只调用会话读取、解密和附件下载接口。工作台与采集器通过本机存档交接，已读群消息和文件按可确认的批次归属参与追问、开发模板和汇报。
 
 在工作台查看接收状态，或打开私有目录的 `reports/collector-status.json` 查看上次结果。状态为 `connected` 且 `fetched=0` 表示上次请求成功且没有新消息。状态为 `error` 或回执超时时，追问和汇报使用本机已归档的资料。需要停止接收时，从仓库目录运行 `docker compose -f compose.yaml -f compose.collector.yaml stop collector`，并先把 `DS_LOCAL_STATE` 设置为该私有目录。
+
+### 仅让采集器使用指定的 Windows 物理出口
+
+如果本机常用网络拦截企微 HTTPS，且管理员已允许这台机器使用另一块物理网卡访问企微，可单独配置接收器。在 PowerShell 运行 `Get-NetAdapter -Physical` 查看网卡名称，然后在仓库目录执行（替换下方示例路径和网卡名称）。
+
+```powershell
+.\scripts\start-collector.ps1 -CredentialFile "D:\private\config\credentials.local.json" -WindowsEgressInterface "Ethernet"
+```
+
+Windows 上需要可运行 Python 3.10 或更高版本的 `pythonw.exe`；可用 `-WindowsEgressPython` 指定完整路径。中转只监听本机回环地址，只接收通过独立随机凭据认证的企微官方 `qyapi.weixin.qq.com:443` 隧道。宿主机上的中转使用配置网卡的标识选定实际 IPv4 出口，Docker 通过 `host.docker.internal` 访问它。默认端口 18791，可在启用时通过 `-WindowsEgressPort` 修改。工作台和其他容器继续使用各自现有的网络。
+
+脚本会在当前用户的 Windows 启动文件夹中创建 `WeComArchive-Egress-…` 快捷方式，用户登录时会在后台启动中转。启动参数只包含程序和配置路径，随机凭据保存在仓库外的私有 `collector` 目录。工作台显示企微返回的采集状态。如果企微提示出口 IP 未获准，请企业管理员在会话内容存档的可信 IP 设置中追加该出口。
+要停止中转、移除这个启动快捷方式并恢复 SDK 默认出口，可执行以下命令。
+
+```powershell
+.\scripts\start-collector.ps1 -CredentialFile "D:\private\config\credentials.local.json" -DisableWindowsEgress
+```

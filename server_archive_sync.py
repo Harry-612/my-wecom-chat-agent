@@ -12,7 +12,7 @@ import sqlite3
 import sys
 import time
 import tempfile
-from contextlib import closing
+from contextlib import closing, contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -78,14 +78,25 @@ def advance_cursor(conn: sqlite3.Connection, seq: int) -> None:
 
 
 def decrypt_key(private: RSA.RsaKey, encrypted: str) -> str:
-    value = PKCS1_v1_5.new(private).decrypt(base64.b64decode(encrypted), None)
-    if value is None:
-        raise RuntimeError("RSA random key decrypt failed")
+    sentinel = os.urandom(32)
+    value = PKCS1_v1_5.new(private).decrypt(base64.b64decode(encrypted, validate=True), sentinel)
+    if not value or value == sentinel:
+        raise ValueError("RSA random key decrypt failed")
     return value.decode("utf-8")
 
 
+@contextmanager
+def collection_stage(name):
+    """Classify the failure without copying SDK messages or credentials to the UI."""
+    try:
+        yield
+    except Exception as exc:
+        exc.collector_stage = name
+        raise
+
+
 def json_content(value: object) -> object:
-    if isinstance(value, str) and value.lstrip().startswith("{"):
+    if isinstance(value, str) and value.lstrip().startswith(("{", "[")):
         try:
             return json.loads(value)
         except json.JSONDecodeError:
@@ -115,7 +126,7 @@ def walk_nested(node: object, path: str, depth: int, parent: str, seq: int, out:
         text = decoded
     if kind or text:
         out.append({"parent_msgid": parent, "seq": seq, "path": path, "depth": depth, "msgtime": msgtime, "msgtype": kind, "sender": str(node.get("from") or ""), "text": text, "raw": node})
-    if decoded is not content:
+    if isinstance(decoded, (dict, list)):
         walk_nested(decoded, f"{path}.content", depth + 1, parent, seq, out)
     for key, value in node.items():
         if key == "content":
@@ -144,7 +155,7 @@ def find_media(node: object, path: str = "", out: list[dict[str, Any]] | None = 
         child_path = f"{path}.{key}" if path else key
         if key == "content":
             decoded = json_content(value)
-            if decoded is not value:
+            if isinstance(decoded, (dict, list)):
                 find_media(decoded, child_path, out, media_type)
         elif isinstance(value, (dict, list)):
             child_hint = key if key in {"image", "voice", "video", "file", "emotion", "ChatRecordImage", "ChatRecordFile"} else media_type
@@ -152,7 +163,7 @@ def find_media(node: object, path: str = "", out: list[dict[str, Any]] | None = 
     return out
 
 
-def download_media(client, sdk_id: str, target: Path, expected_size=None) -> int:
+def download_media(client, sdk_id: str, target: Path, expected_size=None, *, activity=None, sdk_route=None) -> int:
     # An interrupted download must never be visible to readers as a finished file.
     ext = ".part"
     with tempfile.NamedTemporaryFile(dir=target.parent, suffix=ext, delete=False) as output:
@@ -161,7 +172,9 @@ def download_media(client, sdk_id: str, target: Path, expected_size=None) -> int
         with temporary.open("wb") as output:
             cursor = None
             while True:
-                part = client.get_media_data(sdk_fileid=sdk_id, index_buf=cursor, timeout=30)
+                if activity:
+                    activity()
+                part = client.get_media_data(sdk_fileid=sdk_id, index_buf=cursor, timeout=30, **(sdk_route or {}))
                 output.write(part.data)
                 if part.is_finish:
                     break
@@ -177,7 +190,7 @@ def download_media(client, sdk_id: str, target: Path, expected_size=None) -> int
         temporary.unlink(missing_ok=True)
 
 
-def retry_media(conn, client) -> int:
+def retry_media(conn, client, *, activity=None, sdk_route=None) -> int:
     jobs = conn.execute(
         """SELECT r.parent_msgid,r.path,r.sdk_file_id,r.attempts,m.file_path
            FROM media_retry r JOIN media_files m USING(parent_msgid,path,sdk_file_id)
@@ -189,7 +202,7 @@ def retry_media(conn, client) -> int:
         if target.parent.resolve() != MEDIA_DIR.resolve():
             raise ValueError("invalid media retry target")
         try:
-            size = download_media(client, sdk_id, target)
+            size = download_media(client, sdk_id, target, activity=activity, sdk_route=sdk_route)
         except Exception:
             delay = min(6 * 3600, 60 * 2 ** min(attempts, 8))
             conn.execute("UPDATE media_retry SET attempts=attempts+1, next_attempt=? "
@@ -221,19 +234,25 @@ def media_accounted_for(conn, identity, target):
     return not error and size is not None and target.is_file() and target.stat().st_size == size
 
 
-def collect(conn, client, private, start_seq: int) -> dict:
+def collect(conn, client, private, start_seq: int, *, activity=None, sdk_route=None) -> dict:
     seq = start_seq
     fetched = inserted = nested_count = media_count = 0
     MEDIA_DIR.mkdir(parents=True, exist_ok=True)
     while True:
-        response = client.get_chat_data(seq=seq, limit=1000, timeout=10)
+        if activity:
+            activity()
+        with collection_stage("pull"):
+            response = client.get_chat_data(seq=seq, limit=1000, timeout=10, **(sdk_route or {}))
         items = response.chatdata or []
         if not items:
             break
         for item in items:
+            if activity:
+                activity()
             seq = max(seq, int(item.seq))
-            key = decrypt_key(private, item.encrypt_random_key)
-            message = client.decrypt_data(key, item.encrypt_chat_msg)
+            with collection_stage("decrypt"):
+                key = decrypt_key(private, item.encrypt_random_key)
+                message = client.decrypt_data(key, item.encrypt_chat_msg)
             fetched += 1
             msgid = str(message.get('msgid') or item.msgid)
             cur = conn.execute(
@@ -261,7 +280,7 @@ def collect(conn, client, private, start_seq: int) -> dict:
                     continue
                 error = size = None
                 try:
-                    size = download_media(client, media["sdk_file_id"], target)
+                    size = download_media(client, media["sdk_file_id"], target, activity=activity, sdk_route=sdk_route)
                     media_count += 1
                 except Exception as exc:
                     # A concurrent replay may have finished this file while our request failed.
@@ -282,23 +301,41 @@ def collect(conn, client, private, start_seq: int) -> dict:
             conn.commit()
         if len(items) < 1000:
             break
-    media_count += retry_media(conn, client)
+    media_count += retry_media(conn, client, activity=activity, sdk_route=sdk_route)
+    pending = conn.execute("SELECT count(*) FROM media_retry").fetchone()[0]
     report = {'start_seq': start_seq, 'last_seq': int(state(conn, 'last_seq')), 'fetched': fetched, 'inserted': inserted, 'nested_records': nested_count, 'media_downloaded': media_count, 'db': str(DB_PATH), 'media_dir': str(MEDIA_DIR)}
+    report['pending_media'] = pending
     return report
 
 
-def collect_once(start_seq=None):
-    cfg = json.loads(CFG_PATH.read_text(encoding="utf-8-sig"))["wecom_archive"]
-    private = RSA.import_key((CFG_PATH.parent / cfg["private_key_path"]).read_bytes())
-    if not private.has_private():
-        raise ValueError("RSA private key required")
-    client = WeWorkFinance(cfg["corpid"], cfg["secret"], default_timeout=10)
+def collect_once(start_seq=None, *, activity=None):
+    with collection_stage("configuration"):
+        cfg = json.loads(CFG_PATH.read_text(encoding="utf-8-sig"))["wecom_archive"]
+        corpid, secret, key_path = cfg["corpid"], cfg["secret"], cfg["private_key_path"]
+        sdk_route = {}
+        proxy, auth = cfg.get("egress_proxy"), cfg.get("egress_auth")
+        if proxy or auth:
+            from urllib.parse import urlsplit
+            endpoint = urlsplit(proxy or "")
+            if (endpoint.scheme != "http" or endpoint.hostname != "host.docker.internal"
+                    or not endpoint.port or endpoint.netloc != f"host.docker.internal:{endpoint.port}"
+                    or endpoint.path or endpoint.query or endpoint.fragment or not auth):
+                raise ValueError("Invalid private collector relay configuration")
+            sdk_route = {"proxy": proxy, "passwd": auth}
+        if not all(isinstance(value, str) and value.strip() for value in (corpid, secret, key_path)):
+            raise ValueError("Incomplete archive configuration")
+    with collection_stage("private_key"):
+        private = RSA.import_key((CFG_PATH.parent / key_path).read_bytes())
+        if not private.has_private():
+            raise ValueError("RSA private key required")
+    with collection_stage("sdk_init"):
+        client = WeWorkFinance(corpid, secret, default_timeout=10)
     try:
         with closing(db()) as conn:
             seq = int(state(conn, "last_seq", "0")) if start_seq is None else int(start_seq)
             conn.execute("INSERT OR IGNORE INTO sync_state VALUES(?,?)", ("live_start_seq",str(seq)))
             conn.commit()
-            return collect(conn, client, private, seq)
+            return collect(conn, client, private, seq, activity=activity, sdk_route=sdk_route)
     finally:
         # pyweworkfinance 1.1.0 exposes only this idempotent native handle release.
         client._destroy()

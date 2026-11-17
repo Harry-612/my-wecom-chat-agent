@@ -1506,21 +1506,7 @@ class TeamHandler(BaseHTTPRequestHandler):
             user = self._require()
             if not user:
                 return
-            aliases = {a["supplier_code"]: a for a in self.store.list_aliases()}
-            seen: dict[str, str] = {}
-            for status in ("open", "done"):
-                for row in self.store.todos_for(None, status):
-                    bid = str(row.get("batch_id") or "")
-                    # UNASSIGNED-XXX 是占位批次，前缀不是供应商缩写，别混进名单
-                    if bid.upper().startswith("UNASSIGNED"):
-                        continue
-                    m = re.match(r"[A-Za-z]{2,8}", bid)
-                    if m:
-                        seen.setdefault(m.group(0).upper(), bid)
-            missing = [{"supplier_code": c, "batch_id": b}
-                       for c, b in seen.items() if c not in aliases]
-            self._send_json({"ok": True, "aliases": list(aliases.values()),
-                             "missing": sorted(missing, key=lambda x: x["supplier_code"])})
+            self._send_json({"ok": True, **self.store.supplier_alias_directory()})
             return
 
         if path == "/api/kdocs/write/apply":
@@ -2898,10 +2884,13 @@ class TeamHandler(BaseHTTPRequestHandler):
                 self._send_json({"ok": False, "error": "缩写和名称都不能为空"}, 400)
                 return
             try:
-                self.store.set_alias(code, name, source="developer",
-                                     note=str(body.get("note") or ""))
+                saved = self.store.set_alias(code, name, source="developer",
+                                             note=str(body.get("note") or ""))
             except ValueError as exc:
                 self._send_json({"ok": False, "error": str(exc)}, 400)
+                return
+            if saved != name:
+                self._send_json({"ok": False, "error": "该缩写已有不同的已登记名称，请重新核对。"}, 409)
                 return
             # 别名是流程输入，不需要等新消息才生效。让下一轮 5 秒
             # regen 立即重算群匹配和模板，同时不发送任何消息。

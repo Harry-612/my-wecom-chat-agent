@@ -58,6 +58,23 @@ class CollectorTests(unittest.TestCase):
     def count_rows(self, table):
         return self.conn.execute(f"SELECT count(*) FROM {table}").fetchone()[0]
 
+    def test_private_relay_used_for_both_messages_and_attachments(self):
+        cfg = json.loads(receiver.CFG_PATH.read_text(encoding="utf-8"))
+        proxy = "http://host.docker.internal:18842"
+        cfg["wecom_archive"].update(egress_proxy=proxy, egress_auth="collector:test-token")
+        receiver.CFG_PATH.write_text(json.dumps(cfg), encoding="utf-8")
+        self.message(7)
+        self.sdk.get_media_data.return_value = SimpleNamespace(data=b"ok", outindexbuf="", is_finish=True)
+        result = receiver.collect_once()
+        self.assertEqual((result["inserted"], result["media_downloaded"]), (1, 1))
+        for call in (self.sdk.get_chat_data, self.sdk.get_media_data):
+            self.assertEqual(call.call_args.kwargs["proxy"], proxy)
+            self.assertEqual(call.call_args.kwargs["passwd"], "collector:test-token")
+        cfg["wecom_archive"]["egress_proxy"] = "http://other-host:18842"
+        receiver.CFG_PATH.write_text(json.dumps(cfg), encoding="utf-8")
+        with self.assertRaises(ValueError):
+            receiver.collect_once()
+
     def test_interrupted_attachment_then_scheduled_retry(self):
         self.message(11)
         first = SimpleNamespace(data=b"part1", outindexbuf="next", is_finish=False)
@@ -66,6 +83,7 @@ class CollectorTests(unittest.TestCase):
         with patch.object(receiver.time, "time", return_value=1000):
             report = receiver.collect_once()
             self.assertEqual((report["inserted"], report["last_seq"], report["media_downloaded"]), (1, 11, 0))
+            self.assertEqual(report["pending_media"], 1)
             raw_path, error = self.conn.execute("SELECT file_path,error FROM media_files").fetchone()
             path = Path(raw_path)
             self.assertEqual(error, "TimeoutError")
@@ -78,6 +96,7 @@ class CollectorTests(unittest.TestCase):
         with patch.object(receiver.time, "time", return_value=1061):
             report = receiver.collect_once()
         self.assertEqual((report["fetched"], report["media_downloaded"], report["last_seq"]), (0, 1, 11))
+        self.assertEqual(report["pending_media"], 0)
         self.assertEqual(path.read_bytes(), b"part1part2")
         self.assertEqual(self.count_rows("media_retry"), 0)
         self.assertEqual(self.conn.execute("SELECT byte_size,error FROM media_files").fetchone(), (10, None))
@@ -102,13 +121,25 @@ class CollectorTests(unittest.TestCase):
         self.assertEqual(receiver.collect_once()["start_seq"], 30)
         self.assertEqual(self.sdk._destroy.call_count, 3)
 
+    def test_structured_and_encoded_forwarded_content(self):
+        item = {"type": "ChatRecordFile", "content": {"filename": "part.pdf", "sdkfileid": "fixture"}}
+        nested = {"msgtype": "chatrecord", "chatrecord": {"item": [item]}}
+        for content in (nested, json.dumps(nested)):
+            raw = {"msgtype": "mixed", "mixed": {"item": [{"type": "chatrecord", "content": content}]}}
+            files = receiver.find_media(raw)
+            self.assertEqual([(f["sdk_file_id"], f["file_name"]) for f in files], [("fixture", "part.pdf")])
+            rows = []
+            receiver.walk_nested(raw, "$", 0, "synthetic", 1, rows)
+            self.assertEqual(sum(r["msgtype"] == "ChatRecordFile" for r in rows), 1)
+
     def test_decrypt_failure_preserves_previous_cursor_and_releases_sdk(self):
         self.message(9)
         self.message(10)
         self.sdk.get_media_data.return_value = SimpleNamespace(data=b"ok", outindexbuf="", is_finish=True)
         self.sdk.decrypt_data.side_effect = [json.loads(self.envelopes[0].encrypt_chat_msg), ValueError("fixture")]
-        with self.assertRaises(ValueError):
+        with self.assertRaises(ValueError) as caught:
             receiver.collect_once()
+        self.assertEqual(caught.exception.collector_stage, "decrypt")
         self.assertEqual(receiver.state(self.conn, "last_seq"), "9")
         self.assertEqual(self.count_rows("messages"), 1)
         self.sdk._destroy.assert_called_once()
