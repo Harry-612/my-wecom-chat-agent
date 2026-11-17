@@ -1,0 +1,17 @@
+**
+!Dockerfile
+!agent/
+!agent/*.py
+!scripts/
+!scripts/__init__.py
+!scripts/preview.py
+!scripts/local_team.py
+!scripts/gateway.py
+!requirements-team.txt
+!frontend_team/
+!frontend_team/app.html
+!frontend_team/login.html
+!frontend_team/team.css
+!frontend_team/team.js
+!sop/
+!sop/sop_steps.yaml

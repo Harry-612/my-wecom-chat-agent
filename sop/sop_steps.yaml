@@ -1,0 +1,141 @@
+# 示例规则；私有规则请用 SOP_PATH 指向单独文件。
+version: "example"
+revision: "example-1"
+user_supplements: []
+source_files: {}
+agent_policy: {"purpose": "用于本地演示的通用示例；实际规则通过 SOP_PATH 提供。", "external_actions": "人工确认"}
+automation_levels: {"auto": "自动检查", "assisted": "人工确认", "human": "人工处理"}
+roles: {}
+active_operator: {}
+conversation_routing: {}
+wecom_outbound: {}
+source_review: {}
+data_contract: {}
+daily_progress_log: {}
+main_flow:
+  - seq: 1
+    actor: "资料处理员"
+    title: "接收请求"
+    automation_level: "assisted"
+    source_refs: []
+    inputs: []
+    actions: ["接收请求"]
+    outputs: []
+    human_gate: "涉及外部发送或写入时由人工确认"
+  - seq: 2
+    actor: "资料处理员"
+    title: "确认资料归属"
+    automation_level: "assisted"
+    source_refs: []
+    inputs: []
+    actions: ["确认资料归属"]
+    outputs: []
+    human_gate: "涉及外部发送或写入时由人工确认"
+  - seq: 3
+    actor: "资料处理员"
+    title: "登记批次"
+    automation_level: "assisted"
+    source_refs: []
+    inputs: []
+    actions: ["登记批次"]
+    outputs: []
+    human_gate: "涉及外部发送或写入时由人工确认"
+  - seq: 4
+    actor: "资料处理员"
+    title: "整理附件"
+    automation_level: "assisted"
+    source_refs: []
+    inputs: []
+    actions: ["整理附件"]
+    outputs: []
+    human_gate: "涉及外部发送或写入时由人工确认"
+  - seq: 5
+    actor: "资料处理员"
+    title: "核验基础字段"
+    automation_level: "assisted"
+    source_refs: []
+    inputs: []
+    actions: ["核验基础字段"]
+    outputs: []
+    human_gate: "涉及外部发送或写入时由人工确认"
+  - seq: 6
+    actor: "资料处理员"
+    title: "核对图片"
+    automation_level: "assisted"
+    source_refs: []
+    inputs: []
+    actions: ["核对图片"]
+    outputs: []
+    human_gate: "涉及外部发送或写入时由人工确认"
+  - seq: 7
+    actor: "资料处理员"
+    title: "核对表格"
+    automation_level: "assisted"
+    source_refs: []
+    inputs: []
+    actions: ["核对表格"]
+    outputs: []
+    human_gate: "涉及外部发送或写入时由人工确认"
+  - seq: 8
+    actor: "资料处理员"
+    title: "记录缺项"
+    automation_level: "assisted"
+    source_refs: []
+    inputs: []
+    actions: ["记录缺项"]
+    outputs: []
+    human_gate: "涉及外部发送或写入时由人工确认"
+  - seq: 9
+    actor: "资料处理员"
+    title: "准备追问"
+    automation_level: "assisted"
+    source_refs: []
+    inputs: []
+    actions: ["准备追问"]
+    outputs: []
+    human_gate: "涉及外部发送或写入时由人工确认"
+  - seq: 10
+    actor: "资料处理员"
+    title: "人工复核"
+    automation_level: "assisted"
+    source_refs: []
+    inputs: []
+    actions: ["人工复核"]
+    outputs: []
+    human_gate: "涉及外部发送或写入时由人工确认"
+  - seq: 11
+    actor: "资料处理员"
+    title: "生成归档计划"
+    automation_level: "assisted"
+    source_refs: []
+    inputs: []
+    actions: ["生成归档计划"]
+    outputs: []
+    human_gate: "涉及外部发送或写入时由人工确认"
+  - seq: 12
+    actor: "资料处理员"
+    title: "生成汇报"
+    automation_level: "assisted"
+    source_refs: []
+    inputs: []
+    actions: ["生成汇报"]
+    outputs: []
+    human_gate: "涉及外部发送或写入时由人工确认"
+  - seq: 13
+    actor: "资料处理员"
+    title: "记录处理结果"
+    automation_level: "assisted"
+    source_refs: []
+    inputs: []
+    actions: ["记录处理结果"]
+    outputs: []
+    human_gate: "涉及外部发送或写入时由人工确认"
+checks: {"excel": {}, "folder": {}}
+naming_rules: {}
+platform_flows: {}
+pricing: {}
+netdisk_flow: {}
+external_refs: {}
+notification_rules: {}
+human_gates: {}
+review_acceptance: {}

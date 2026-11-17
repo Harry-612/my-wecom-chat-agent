@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>示例企业 · 资料整理工作台</title>
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-mark">DM</div>
+      <div>
+        <strong>示例企业 · 资料整理工作台</strong>
+        <small>13 步自动执行 / 人工确认 / 证据核对</small>
+      </div>
+    </div>
+    <div class="run-meta" id="run-meta">
+      <span class="chip">等待数据</span>
+    </div>
+    <div class="top-actions">
+      <button class="btn btn-primary" id="refresh-btn" type="button">同步最新数据</button>
+      <a class="btn btn-ghost" id="report-link" href="/report/13steps" target="_blank" rel="noopener">打开 13 步报告</a>
+    </div>
+  </header>
+
+  <main class="shell">
+    <section class="metrics" id="metrics" aria-label="概览"></section>
+
+    <section class="toolbar">
+      <div class="toolbar-left">
+        <label class="field-label" for="batch-select">批次</label>
+        <select id="batch-select" class="select"></select>
+        <span class="muted" id="batch-summary"></span>
+      </div>
+      <nav class="tabs" id="tabs" aria-label="视图">
+        <button class="tab active" data-tab="overview" type="button">批次概览</button>
+        <button class="tab" data-tab="gates" type="button">审核队列 <em id="pending-badge">0</em></button>
+        <button class="tab" data-tab="requests" type="button">需要你提供 <em id="request-badge">0</em></button>
+        <button class="tab" data-tab="drafts" type="button">外发草稿 <em id="draft-badge">0</em></button>
+        <button class="tab" data-tab="skus" type="button">SKU 明细</button>
+        <button class="tab" data-tab="steps" type="button">13 步</button>
+        <button class="tab" data-tab="naming" type="button">命名归档</button>
+        <button class="tab" data-tab="messages" type="button">消息证据</button>
+      </nav>
+    </section>
+
+    <section class="view" id="view">
+      <div class="empty">
+        <h2>还没有加载数据</h2>
+        <p>先运行 <code>run.ps1 run</code> 生成报告，或点击右上角“导入 JSON”选择 <code>reports/sop_run.json</code>。</p>
+      </div>
+    </section>
+  </main>
+
+  <aside class="drawer" id="drawer" aria-hidden="true">
+    <div class="drawer-head">
+      <div>
+        <span class="eyebrow" id="drawer-kind">审核项</span>
+        <h2 id="drawer-title">详情</h2>
+      </div>
+      <button class="icon-btn" id="drawer-close" type="button" aria-label="关闭">×</button>
+    </div>
+    <div class="drawer-body" id="drawer-body"></div>
+    <div class="drawer-foot" id="drawer-foot"></div>
+  </aside>
+
+  <div class="toast" id="toast" role="status"></div>
+
+  <script src="./app.js"></script>
+</body>
+</html>

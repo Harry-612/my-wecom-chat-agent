@@ -1,0 +1,9 @@
+# Dependencies for the original application and collection tools.
+# The read-only preview uses only the Python standard library.
+pyweworkfinance==1.1.0
+pycryptodome>=3.20
+PyYAML>=6.0
+openpyxl>=3.1
+Pillow>=10.0
+pypdf>=5.0
+numpy>=1.26

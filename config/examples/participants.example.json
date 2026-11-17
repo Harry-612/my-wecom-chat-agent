@@ -1,0 +1,10 @@
+{
+  "current_user": {
+    "id": "demo-operator",
+    "name": "示例操作员",
+    "aliases": [],
+    "role": "employee"
+  },
+  "employees": [],
+  "suppliers": []
+}

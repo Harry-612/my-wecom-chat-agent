@@ -1,0 +1,191 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1">
+<title>示例企业资料整理系统 · 登录</title>
+<link rel="stylesheet" href="/team.css">
+</head>
+<body class="login-body">
+
+<div class="login-wrap">
+  <div class="login-side">
+    <div class="mark">多</div>
+    <h1>示例企业资料整理系统</h1>
+    <p>把企微群里的供应商资料，自动整理成可以直接上架的清单。<br>开发、运营、数据三方各看各的待办，不用再翻聊天记录找谁该做什么。</p>
+
+    <div class="login-feats">
+      <div class="login-feat">
+        <div class="dot">📋</div>
+        <div><b>待办自动生成</b><span>每小时从聊天记录算出该做什么，分成开发 / 运营 / 数据三份</span></div>
+      </div>
+      <div class="login-feat">
+        <div class="dot">💬</div>
+        <div><b>有疑问直接问</b><span>反馈窗口能回答规则问题、查某个 SKU 卡在哪，改动都会留记录</span></div>
+      </div>
+      <div class="login-feat">
+        <div class="dot">🔒</div>
+        <div><b>按岗位隔离</b><span>每个人登录后只看到自己该处理的，管理员能看到全局</span></div>
+      </div>
+    </div>
+  </div>
+
+  <div class="login-card">
+    <div class="tabs" id="tabs">
+      <button class="tab active" data-pane="login">登录</button>
+      <button class="tab" data-pane="register">注册新账号</button>
+    </div>
+
+    <div class="pane" id="pane-login">
+      <label class="field">
+        <span>账号</span>
+        <input id="login-user" type="text" autocomplete="username" placeholder="请输入账号">
+      </label>
+      <label class="field">
+        <span>密码</span>
+        <input id="login-pass" type="password" autocomplete="current-password" placeholder="请输入密码">
+      </label>
+      <button class="btn primary block" id="login-btn">登 录</button>
+      <div class="msg" id="login-msg"></div>
+    </div>
+
+    <div class="pane hidden" id="pane-register">
+      <label class="field">
+        <span>姓名</span>
+        <input id="reg-name" type="text" placeholder="如：张三">
+      </label>
+      <label class="field">
+        <span>账号</span>
+        <input id="reg-user" type="text" autocomplete="username" placeholder="建议用英文名，至少 3 个字符">
+      </label>
+      <label class="field">
+        <span>密码</span>
+        <input id="reg-pass" type="password" autocomplete="new-password" placeholder="至少 6 位">
+      </label>
+      <div class="field">
+        <span>我在哪个岗位</span>
+        <div class="role-pick" id="role-pick">
+          <button type="button" class="role-btn" data-role="developer">开发</button>
+          <button type="button" class="role-btn" data-role="operations">运营</button>
+          <button type="button" class="role-btn" data-role="data">数据</button>
+        </div>
+      </div>
+      <button class="btn primary block" id="reg-btn">提交注册</button>
+      <p class="hint">注册后需要管理员批准。批准后回到这里登录即可。</p>
+      <div class="msg" id="reg-msg"></div>
+    </div>
+
+    <div class="admin-entry">
+      <button class="link-btn" id="admin-entry">管理员登录 →</button>
+      <div class="admin-tip hidden" id="admin-tip">管理员用专门账号登录，无需注册。忘记密码请联系系统维护人。</div>
+    </div>
+  </div>
+</div>
+
+<script>
+(function () {
+  var $ = function (id) { return document.getElementById(id); };
+  var selectedRole = "";
+
+  document.querySelectorAll(".tab").forEach(function (t) {
+    t.addEventListener("click", function () {
+      document.querySelectorAll(".tab").forEach(function (x) { x.classList.remove("active"); });
+      t.classList.add("active");
+      $("pane-login").classList.toggle("hidden", t.dataset.pane !== "login");
+      $("pane-register").classList.toggle("hidden", t.dataset.pane !== "register");
+    });
+  });
+
+  document.querySelectorAll(".role-btn").forEach(function (b) {
+    b.addEventListener("click", function () {
+      document.querySelectorAll(".role-btn").forEach(function (x) { x.classList.remove("active"); });
+      b.classList.add("active");
+      selectedRole = b.dataset.role;
+    });
+  });
+
+  $("admin-entry").addEventListener("click", function () {
+    $("admin-tip").classList.toggle("hidden");
+    $("login-user").value = "admin";
+    $("login-user").focus();
+    $("login-msg").textContent = "";
+  });
+
+  function post(url, data) {
+    return fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      credentials: "same-origin",
+      body: JSON.stringify(data || {})
+    }).then(function (r) { return r.json().then(function (j) { return { status: r.status, body: j }; }); });
+  }
+
+  function show(el, text, ok) {
+    el.textContent = text || "";
+    el.className = "msg " + (ok ? "ok" : "bad");
+  }
+
+  $("login-btn").addEventListener("click", function () {
+    var btn = this;
+    btn.disabled = true;
+    show($("login-msg"), "正在登录…", true);
+    post("/api/login", { username: $("login-user").value, password: $("login-pass").value })
+      .then(function (res) {
+        if (res.body.ok) {
+          show($("login-msg"), "登录成功，正在进入…", true);
+          location.href = "/app";
+        } else {
+          show($("login-msg"), res.body.error || "登录失败", false);
+          btn.disabled = false;
+        }
+      })
+      .catch(function (e) { show($("login-msg"), "网络错误：" + e.message, false); btn.disabled = false; });
+  });
+
+  $("login-pass").addEventListener("keydown", function (e) {
+    if (e.key === "Enter") $("login-btn").click();
+  });
+
+  $("reg-btn").addEventListener("click", function () {
+    var btn = this;
+    if (!selectedRole) { show($("reg-msg"), "请先选择岗位", false); return; }
+    btn.disabled = true;
+    show($("reg-msg"), "正在提交…", true);
+    post("/api/register", {
+      display_name: $("reg-name").value,
+      username: $("reg-user").value,
+      password: $("reg-pass").value,
+      role: selectedRole
+    }).then(function (res) {
+      if (res.body.ok) {
+        show($("reg-msg"), res.body.message || "注册成功，等管理员批准", true);
+      } else {
+        show($("reg-msg"), res.body.error || "注册失败", false);
+      }
+      btn.disabled = false;
+    }).catch(function (e) { show($("reg-msg"), "网络错误：" + e.message, false); btn.disabled = false; });
+  });
+
+  fetch("/api/me", { credentials: "same-origin" }).then(function (r) { return r.json(); }).then(function (j) {
+    if (j && j.logged_in) location.href = "/app";
+  }).catch(function () {});
+
+  // 前端发版自动生效：登录页也比对内容指纹，变了自动重载（不依赖 team.js）。
+  var clientVersion = "";
+  function checkClientVersion() {
+    fetch("/api/client_version").then(function (r) { return r.json(); }).then(function (j) {
+      var v = j && j.version;
+      if (!v) return;
+      if (!clientVersion) { clientVersion = v; return; }
+      if (v !== clientVersion) {
+        clientVersion = v;   // 先对齐基线，避免重载未生效时反复触发
+        location.reload();
+      }
+    }).catch(function () {});
+  }
+  checkClientVersion();
+  setInterval(function () { if (!document.hidden) checkClientVersion(); }, 10000);
+})();
+</script>
+</body>
+</html>
