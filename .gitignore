@@ -25,6 +25,7 @@
 !/agent/
 !/config/
 !/docs/
+!/migration/
 !/docker/
 !/deploy/
 !/frontend/

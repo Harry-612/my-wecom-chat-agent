@@ -17,3 +17,7 @@
 !sop/sop_steps.yaml
 !server_archive_sync.py
 !scripts/collect_live.py
+!scripts/portable_state.py
+!config/
+!config/examples/
+!config/examples/*.example.json

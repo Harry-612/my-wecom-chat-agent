@@ -1,0 +1,45 @@
+{
+  "repository": "Harry-612/my-wecom-chat-agent",
+  "release_tag": "portable-20261118",
+  "release_url": "https://github.com/Harry-612/my-wecom-chat-agent/releases/tag/portable-20261118",
+  "asset": "history-20261118.zip",
+  "sha256": "462d8fcec8d6868e51b70e9814df58621e9933e8551b57a523107da170db51e4",
+  "bytes": 1732356508,
+  "snapshot_created_at": "2026-11-18T07:05:33.594200+00:00",
+  "format": "wecom-local-state",
+  "format_version": 1,
+  "file_count": 297,
+  "database_counts": {
+    "archive.db": {
+      "messages": 2062,
+      "nested_messages": 1451,
+      "media_files": 389,
+      "conversations": 35,
+      "sop_tasks": 2706
+    },
+    "team.db": {
+      "users": 5,
+      "sessions": 0,
+      "todos": 80,
+      "batch_registry": 26,
+      "supplier_aliases": 0,
+      "kdocs_rows": 793
+    }
+  },
+  "media": {
+    "physical_files": 281,
+    "bytes": 1731131965,
+    "indexed_records": 389,
+    "exact_filename_matches": 85,
+    "unmatched_index_records": 304,
+    "known_archive_warnings": [
+      {
+        "path": "media/808_6321007892725018767_1793347384184_0.zip",
+        "issue": "zip_directory_unreadable",
+        "preserved": true
+      }
+    ],
+    "note": "Unmatched historical records and the damaged original ZIP are preserved as known gaps; no claim of full media recovery."
+  },
+  "credentials": "External credentials excluded; new local account passwords generated on restore."
+}

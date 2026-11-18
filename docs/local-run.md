@@ -1,5 +1,7 @@
 # 在本机启动
 
+新电脑恢复历史或初始化空白工作台，优先按 [个人电脑恢复指南](personal-computer.md) 执行。Windows 的 `scripts/start-local.ps1` 已支持 `-BackupArchive`、自动初始化以及 `-Port`。下面保留样例和各服务的独立启动方式。
+
 ## 预览 13 步 SOP 报告
 
 在仓库根目录使用 Python 3.12 或 3.13 运行以下命令。在 Windows 上可以将 `python` 替换为 `py -3.13`。
@@ -35,7 +37,7 @@ docker compose ps
   logs/     本地运行记录
 ```
 
-本地模式下 `credentials.local.json` 可用空对象 `{}`；请使用旧系统的参与人员配置副本，或同结构的空白模板。SQLite 快照应通过一致性备份或在原数据停止写入后取得，同时迁移依赖的索引。现存用户通过原账号密码登录。只有在需要新建管理员时才设置当前终端的 `TEAM_ADMIN_USER`、`TEAM_ADMIN_PASS`，该配置不会重置已有用户。健康检查接口为 `/api/client_version`。
+本地模式下 `credentials.local.json` 可用空对象 `{}`；请使用旧系统的参与人员配置副本，或同结构的空白模板。SQLite 快照应通过一致性备份或在原数据停止写入后取得，同时迁移依赖的索引。通过启动脚本初始化或恢复的工作台使用状态目录 `local-login.json` 和 `role-logins.json` 中新生成的账号密码；原电脑未经恢复的现有副本仍使用其原账号密码。只有在需要新建管理员时才设置当前终端的 `TEAM_ADMIN_USER`、`TEAM_ADMIN_PASS`，该配置不会重置已有用户。健康检查接口为 `/api/client_version`。
 
 团队后端只接入 Docker 内部网络。单独的转发容器将宿主机回环端口转发到固定的团队服务地址，不挂载业务数据。配置、附件以只读方式挂载，数据、报告与日志的副本可以写入。团队服务未启动旧 supervisor 的隧道、采集、姓名同步或定时重算任务。外发、金山实际写入和网盘执行器接口在此入口返回 403，Python 主动对外建立连接也会被拒绝。历史消息和报表能展示多少取决于副本已有的数据及附件。
 
@@ -64,10 +66,10 @@ py -3.13 -m scripts.check_netdisk --legacy-root D:/ds --output D:/ds/my-wecom-ch
 
 ## 在本机持续接收企业微信存档
 
-先按上面的步骤启动工作台，再运行以下 PowerShell 命令。将路径替换为已授权的会话内容存档配置。脚本读取其中的 `wecom_archive` 和对应 RSA 私钥，把接收专用配置放在仓库外的数据目录。原文件保持原位。
+先按上面的步骤启动工作台，再运行以下 PowerShell 命令。`-StateDirectory` 必须与启动工作台时使用的目录一致；以下示例采用个人电脑恢复指南中的目录。将凭据路径替换为已授权的会话内容存档配置。脚本读取其中的 `wecom_archive` 和对应 RSA 私钥，把接收专用配置放在仓库外的数据目录。原文件保持原位。
 
 ```powershell
-.\scripts\start-collector.ps1 -CredentialFile "D:\private\config\credentials.local.json"
+.\scripts\start-collector.ps1 -StateDirectory "$HOME\wecom-local-state" -CredentialFile "D:\private\config\credentials.local.json"
 ```
 
 采集器沿用本机存档的 `last_seq` 断点。成功后每分钟再拉一次，拉取失败后每三分钟重试。企微会话存档需要允许实际的出口 IP，接收容器只调用会话读取、解密和附件下载接口。工作台与采集器通过本机存档交接，已读群消息和文件按可确认的批次归属参与追问、开发模板和汇报。
@@ -79,7 +81,7 @@ py -3.13 -m scripts.check_netdisk --legacy-root D:/ds --output D:/ds/my-wecom-ch
 如果本机常用网络拦截企微 HTTPS，且管理员已允许这台机器使用另一块物理网卡访问企微，可单独配置接收器。在 PowerShell 运行 `Get-NetAdapter -Physical` 查看网卡名称，然后在仓库目录执行（替换下方示例路径和网卡名称）。
 
 ```powershell
-.\scripts\start-collector.ps1 -CredentialFile "D:\private\config\credentials.local.json" -WindowsEgressInterface "Ethernet"
+.\scripts\start-collector.ps1 -StateDirectory "$HOME\wecom-local-state" -CredentialFile "D:\private\config\credentials.local.json" -WindowsEgressInterface "Ethernet"
 ```
 
 Windows 上需要可运行 Python 3.10 或更高版本的 `pythonw.exe`；可用 `-WindowsEgressPython` 指定完整路径。中转只监听本机回环地址，只接收通过独立随机凭据认证的企微官方 `qyapi.weixin.qq.com:443` 隧道。宿主机上的中转使用配置网卡的标识选定实际 IPv4 出口，Docker 通过 `host.docker.internal` 访问它。默认端口 18791，可在启用时通过 `-WindowsEgressPort` 修改。工作台和其他容器继续使用各自现有的网络。
@@ -88,5 +90,5 @@ Windows 上需要可运行 Python 3.10 或更高版本的 `pythonw.exe`；可用
 要停止中转、移除这个启动快捷方式并恢复 SDK 默认出口，可执行以下命令。
 
 ```powershell
-.\scripts\start-collector.ps1 -CredentialFile "D:\private\config\credentials.local.json" -DisableWindowsEgress
+.\scripts\start-collector.ps1 -StateDirectory "$HOME\wecom-local-state" -CredentialFile "D:\private\config\credentials.local.json" -DisableWindowsEgress
 ```

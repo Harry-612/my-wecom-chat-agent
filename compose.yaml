@@ -45,7 +45,7 @@ services:
       team:
         condition: service_healthy
     ports:
-      - "127.0.0.1:18790:8080"
+      - "127.0.0.1:${TEAM_PORT:-18790}:8080"
     networks: [loopback-ingress, local-team]
     read_only: true
     cap_drop: [ALL]

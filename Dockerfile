@@ -18,6 +18,9 @@ EXPOSE 8080
 ENTRYPOINT ["python", "-I", "-B", "/opt/local_gateway.py"]
 
 FROM common AS team
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends unar \
+    && rm -rf /var/lib/apt/lists/*
 COPY requirements-team.txt /tmp/requirements-team.txt
 RUN python -m pip install --no-cache-dir -r /tmp/requirements-team.txt
 COPY scripts/__init__.py scripts/local_team.py ./scripts/
@@ -28,11 +31,17 @@ EXPOSE 8790
 HEALTHCHECK --interval=20s --timeout=5s --start-period=15s CMD ["python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8790/api/client_version',timeout=3).read()"]
 CMD ["python", "-m", "scripts.local_team"]
 
+FROM common AS setup
+COPY scripts/__init__.py scripts/portable_state.py ./scripts/
+COPY config/examples/ ./config/examples/
+COPY sop/sop_steps.yaml ./sop/sop_steps.yaml
+ENTRYPOINT ["python", "-B", "-m", "scripts.portable_state"]
+
 FROM python:3.13-slim AS collector
 WORKDIR /app
 ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
 RUN python -m pip install --no-cache-dir pyweworkfinance==1.1.0 "pycryptodome>=3.20"
-COPY agent/__init__.py agent/local_paths.py ./agent/
+COPY agent/__init__.py agent/local_paths.py agent/collector_schema.py ./agent/
 COPY scripts/__init__.py scripts/collect_live.py ./scripts/
 COPY server_archive_sync.py ./
 USER 65532:65532
