@@ -25,6 +25,7 @@ services:
       - "./server_archive_sync.py:/app/server_archive_sync.py:ro"
       - "./scripts/collect_live.py:/app/scripts/collect_live.py:ro"
       - "./agent/local_paths.py:/app/agent/local_paths.py:ro"
+      - "./agent/collector_schema.py:/app/agent/collector_schema.py:ro"
       - "${DS_LOCAL_STATE:?Specify DS_LOCAL_STATE}/collector/credentials.json:/run/archive/credentials.json:ro"
       - "${DS_LOCAL_STATE}/collector/private.pem:/run/archive/private.pem:ro"
       - "${DS_LOCAL_STATE}/data:/state/data"
