@@ -8,6 +8,7 @@ import sqlite3
 import stat
 import tempfile
 import unittest
+from unittest.mock import patch
 import zipfile
 
 from agent.team_store import Store
@@ -219,6 +220,102 @@ class PortableStateTests(unittest.TestCase):
             with closing(sqlite3.connect(destination / name)) as conn:
                 restored_audit = json.loads(conn.execute("SELECT file_audit FROM historical_audit").fetchone()[0])
             self.assertEqual(restored_audit["files"][0]["file_path"], "/state/media/sample.txt")
+
+    def multipart(self):
+        export_snapshot(self.state, self.archive)
+        content = self.archive.read_bytes()
+        manifest = {
+            "format": "wecom-local-state-parts", "version": 1,
+            "archive": {"name": self.archive.name, "size": len(content), "sha256": hashlib.sha256(content).hexdigest()},
+            "parts": [],
+        }
+        size = max(len(content) // 3, 1)
+        for index, offset in enumerate(range(0, len(content), size), 1):
+            part = content[offset:offset + size]
+            name = f"{self.archive.name}.part{index:03d}"
+            (self.root / name).write_bytes(part)
+            manifest["parts"].append({"name": name, "size": len(part), "sha256": hashlib.sha256(part).hexdigest()})
+        path = self.root / "history.parts.json"
+        path.write_text(json.dumps(manifest), encoding="utf-8")
+        return path, manifest
+
+    def test_multipart_roundtrip_uses_temporary_storage(self):
+        (self.state / "media" / "example.txt").write_bytes(b"portable attachment")
+        manifest_path, manifest = self.multipart()
+        before = {path.name for path in self.root.iterdir()}
+        destination = self.root / "restored"
+        with patch("scripts.portable_state.tempfile.TemporaryDirectory", wraps=tempfile.TemporaryDirectory) as temporary:
+            result = restore_snapshot(manifest_path, destination)
+        temporary.assert_called_once_with(prefix=".portable-archive-")
+        self.assertTrue(result["restored"])
+        self.assertEqual((destination / "media" / "example.txt").read_bytes(), b"portable attachment")
+        self.assertEqual({path.name for path in self.root.iterdir()}, before | {"restored"})
+        account = json.loads((destination / "local-login.json").read_text(encoding="utf-8"))
+        self.assertTrue(Store(destination / "data" / "team.db").login(account["username"], account["password"])["ok"])
+        self.assertEqual(self.archive.stat().st_size, manifest["archive"]["size"])
+
+    def test_multipart_tampered_part_preserves_destination(self):
+        manifest_path, manifest = self.multipart()
+        part = self.root / manifest["parts"][0]["name"]
+        data = part.read_bytes()
+        part.write_bytes(bytes([data[0] ^ 1]) + data[1:])
+        destination = self.root / "restored"
+        with self.assertRaisesRegex(ValueError, "checksum mismatch"):
+            restore_snapshot(manifest_path, destination)
+        self.assertFalse(destination.exists())
+
+    def test_multipart_missing_part_fails_before_assembly(self):
+        manifest_path, manifest = self.multipart()
+        (self.root / manifest["parts"][-1]["name"]).unlink()
+        with patch("scripts.portable_state.tempfile.TemporaryDirectory") as temporary:
+            with self.assertRaisesRegex(ValueError, "missing"):
+                restore_snapshot(manifest_path, self.root / "restored")
+        temporary.assert_not_called()
+
+    def test_multipart_rejects_unsafe_duplicate_and_symbolic_paths(self):
+        manifest_path, manifest = self.multipart()
+        original = json.dumps(manifest)
+        for name in ("../escape.part", "/absolute.part", "folder/file.part", r"folder\file.part", "C:drive.part", "CON"):
+            with self.subTest(name=name):
+                changed = json.loads(original)
+                changed["parts"][0]["name"] = name
+                manifest_path.write_text(json.dumps(changed), encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    restore_snapshot(manifest_path, self.root / "restored")
+        changed = json.loads(original)
+        changed["parts"].append(changed["parts"][0])
+        manifest_path.write_text(json.dumps(changed), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "duplicate"):
+            restore_snapshot(manifest_path, self.root / "restored")
+        manifest_path.write_text(original, encoding="utf-8")
+        original_is_symlink = Path.is_symlink
+        first_name = manifest["parts"][0]["name"]
+        with patch.object(Path, "is_symlink", lambda path: path.name == first_name or original_is_symlink(path)):
+            with self.assertRaisesRegex(ValueError, "symbolic link"):
+                restore_snapshot(manifest_path, self.root / "restored")
+
+    def test_multipart_validates_total_size_and_whole_checksum(self):
+        manifest_path, manifest = self.multipart()
+        manifest["archive"]["size"] += 1
+        manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "add up"):
+            restore_snapshot(manifest_path, self.root / "restored")
+        manifest["archive"]["size"] -= 1
+        manifest["archive"]["sha256"] = "0" * 64
+        manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "archive SHA256"):
+            restore_snapshot(manifest_path, self.root / "restored")
+        self.assertFalse((self.root / "restored").exists())
+
+    def test_multipart_occupied_destination_rejected_before_reading_parts(self):
+        manifest_path, manifest = self.multipart()
+        (self.root / manifest["parts"][0]["name"]).unlink()
+        original = (self.state / "local-login.json").read_bytes()
+        with patch("scripts.portable_state.tempfile.TemporaryDirectory") as temporary:
+            with self.assertRaisesRegex(ValueError, "Destination must be absent or empty"):
+                restore_snapshot(manifest_path, self.state)
+        temporary.assert_not_called()
+        self.assertEqual((self.state / "local-login.json").read_bytes(), original)
 
 
 if __name__ == "__main__":

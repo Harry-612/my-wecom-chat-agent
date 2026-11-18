@@ -6,14 +6,14 @@
 
 - `README.md` 给出 Windows 启动入口。
 - `docs/personal-computer.md` 给出数据包下载、校验、恢复、登录及 Linux 命令。
-- `migration/latest.json` 标明对应 Release、资产文件名、SHA-256、文件大小和历史缺口。
+- `migration/latest.json` 标明对应 Release、分片清单资产的文件名、SHA-256、文件大小、`assembled_archive` 完整 ZIP 元数据和历史缺口。
 - `docs/local-run.md` 说明实时企微采集、网盘和各容器的运行方式。
 
 ## 操作顺序
 
-1. 检查 Docker Linux 引擎、磁盘空间及端口。恢复和解压约需同时容纳数据包及两份临时/目标数据，按迁移清单大小预留空间。
-2. 使用用户已授权的 GitHub 登录读取本私有仓库 Release，校验 ZIP 的 SHA-256。仓库代码的 Download ZIP 与历史数据资产分别下载。
-3. 确定个人电脑的新状态目录。Windows 首次恢复使用 `scripts/start-local.ps1 -StateDirectory <目录> -BackupArchive <数据包>`。已有非空状态目录应继续使用或换一个新目录进行恢复，脚本不会覆盖它。
+1. 检查 Docker Linux 引擎、磁盘空间及端口。恢复时需要同时容纳已下载分片、setup 容器 `/tmp` 中合并的完整 ZIP 和解压状态数据，另留镜像构建空间。Windows 还需检查 Docker Desktop 虚拟磁盘可用空间。
+2. 使用用户已授权的 GitHub 登录读取本私有仓库 Release。推荐 `gh release download portable-20261118 --repo Harry-612/my-wecom-chat-agent --pattern 'history-20261118.*' --dir <下载目录>`。将 `history-20261118.manifest.json` 和全部 `history-20261118.zip.partNNN` 保持原名放在同一目录，先按 `migration/latest.json` 校验清单文件哈希。仓库代码的 Download ZIP 与历史数据资产分别下载。
+3. 确定个人电脑的新状态目录。Windows 首次恢复使用 `scripts/start-local.ps1 -StateDirectory <目录> -BackupArchive <下载目录>/history-20261118.manifest.json`。工具按清单顺序校验全部分片、合并 ZIP、核验完整 ZIP 和包内文件。Linux 把下载目录只读挂载到 `/backup`，传入 `--archive /backup/history-20261118.manifest.json`。旧版单个 ZIP 仍可恢复。已有非空状态目录应继续使用或换一个新目录进行恢复，脚本不会覆盖它。
 4. 从状态目录的 `local-login.json`、`role-logins.json` 读取新账号供本机登录，核验管理员及数据、运营、开发岗位。
 5. 核验 `/api/client_version`、工作流批次、供应商缩写名单、历史消息和可用附件。迁移清单中的旧附件缺口和损坏状态需要在交付时说明。
 6. 用户要接入实时企微时，再使用其新电脑的授权配置运行 `scripts/start-collector.ps1`。核验实际采集回执并处理可信 IP。原电脑的出口地址或代理不能当作新机器的默认值。

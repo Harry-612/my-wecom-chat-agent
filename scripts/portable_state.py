@@ -21,6 +21,7 @@ from agent.team_store import Store, hash_password, now
 
 
 FORMAT = "wecom-local-state"
+PARTS_FORMAT = "wecom-local-state-parts"
 VERSION = 1
 DIRECTORIES = ("config", "data", "media", "reports", "logs", "recovery")
 CONFIG_FILES = {
@@ -65,11 +66,16 @@ def _excluded(path: Path) -> bool:
     )
 
 
-@contextmanager
-def _destination(state: Path):
+def _check_destination(state: Path) -> None:
     state = state.absolute()
     if state.is_symlink() or (state.exists() and (not state.is_dir() or any(state.iterdir()))):
         raise ValueError("Destination must be absent or empty; existing data was preserved")
+
+
+@contextmanager
+def _destination(state: Path):
+    state = state.absolute()
+    _check_destination(state)
     state.parent.mkdir(parents=True, exist_ok=True)
     lock = state.with_name(state.name + ".setup.lock")
     descriptor = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
@@ -308,7 +314,95 @@ def export_snapshot(state: Path, output: Path) -> dict:
     return {"archive": str(output), "files": len(manifest["files"]), "bytes": output.stat().st_size}
 
 
+def _part_name(value: object) -> str:
+    if not isinstance(value, str) or "/" in value or "\\" in value:
+        raise ValueError("Multipart file names must be safe basenames")
+    _safe_name("media/" + value)
+    return value
+
+
+def _positive_size(value: object) -> int:
+    if not isinstance(value, int) or isinstance(value, bool) or value <= 0:
+        raise ValueError("Multipart sizes must be positive integers")
+    return value
+
+
+def _sha256_value(value: object) -> str:
+    if not isinstance(value, str) or len(value) != 64 or any(char not in "0123456789abcdefABCDEF" for char in value):
+        raise ValueError("Multipart SHA256 value is invalid")
+    return value.lower()
+
+
+@contextmanager
+def _restore_archive(archive_path: Path):
+    """Resolve a ZIP or verify and assemble ordered release parts on local temp storage."""
+    if archive_path.suffix.lower() != ".json":
+        yield archive_path
+        return
+    if archive_path.is_symlink():
+        raise ValueError("Multipart manifest must not be a symbolic link")
+    manifest = json.loads(archive_path.read_text(encoding="utf-8-sig"))
+    if not isinstance(manifest, dict) or manifest.get("format") != PARTS_FORMAT or manifest.get("version") != VERSION:
+        raise ValueError("Unsupported multipart snapshot format")
+    archive = manifest.get("archive")
+    if not isinstance(archive, dict):
+        raise ValueError("Multipart archive description is missing")
+    archive_name = _part_name(archive.get("name"))
+    archive_size = _positive_size(archive.get("size"))
+    archive_digest = _sha256_value(archive.get("sha256"))
+    parts = manifest.get("parts")
+    if not isinstance(parts, list) or not parts:
+        raise ValueError("Multipart snapshot has no parts")
+    entries = []
+    names = set()
+    for part in parts:
+        if not isinstance(part, dict):
+            raise ValueError("Multipart part description is invalid")
+        name = _part_name(part.get("name"))
+        if name.casefold() in names or name.casefold() in {archive_name.casefold(), archive_path.name.casefold()}:
+            raise ValueError("Multipart snapshot contains duplicate or conflicting names")
+        names.add(name.casefold())
+        size = _positive_size(part.get("size"))
+        digest = _sha256_value(part.get("sha256"))
+        source = archive_path.parent / name
+        if source.is_symlink() or not source.is_file():
+            raise ValueError("Multipart snapshot part is missing or is a symbolic link: " + name)
+        if source.stat().st_size != size:
+            raise ValueError("Multipart snapshot part size mismatch: " + name)
+        entries.append((source, size, digest))
+    if sum(size for _, size, _ in entries) != archive_size:
+        raise ValueError("Multipart sizes do not add up to the archive size")
+    # /backup is mounted read-only. Never assemble alongside the downloaded parts.
+    with tempfile.TemporaryDirectory(prefix=".portable-archive-") as temporary:
+        assembled = Path(temporary) / archive_name
+        whole_digest = hashlib.sha256()
+        total_size = 0
+        with assembled.open("xb") as writer:
+            for source, expected_size, expected_digest in entries:
+                part_digest = hashlib.sha256()
+                part_size = 0
+                with source.open("rb") as reader:
+                    while chunk := reader.read(1024 * 1024):
+                        writer.write(chunk)
+                        whole_digest.update(chunk)
+                        part_digest.update(chunk)
+                        part_size += len(chunk)
+                if part_size != expected_size or part_digest.hexdigest() != expected_digest:
+                    raise ValueError("Multipart snapshot checksum mismatch: " + source.name)
+                total_size += part_size
+        if total_size != archive_size or whole_digest.hexdigest() != archive_digest:
+            raise ValueError("Multipart archive SHA256 mismatch")
+        yield assembled
+
+
 def restore_snapshot(archive_path: Path, state: Path) -> dict:
+    # Reject an occupied destination before reading or assembling large release parts.
+    _check_destination(state)
+    with _restore_archive(archive_path) as archive:
+        return _restore_zip(archive, state)
+
+
+def _restore_zip(archive_path: Path, state: Path) -> dict:
     with zipfile.ZipFile(archive_path) as archive:
         names = archive.namelist()
         if len(names) != len(set(name.casefold() for name in names)) or names.count("manifest.json") != 1:

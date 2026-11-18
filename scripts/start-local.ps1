@@ -30,8 +30,10 @@ if (-not $hasState) {
     if ($BackupArchive) {
         $archive = (Resolve-Path -LiteralPath $BackupArchive).Path
         if (-not (Test-Path -LiteralPath $archive -PathType Leaf)) { throw "Backup archive must be a file." }
-        $runArgs += @("--mount", "type=bind,source=$archive,target=/backup/history.zip,readonly")
-        $setupArgs = @("restore", "--archive", "/backup/history.zip", "--state", "/state-parent/$leaf")
+        $archiveParent = Split-Path -Parent $archive
+        $archiveName = Split-Path -Leaf $archive
+        $runArgs += @("--mount", "type=bind,source=$archiveParent,target=/backup,readonly")
+        $setupArgs = @("restore", "--archive", "/backup/$archiveName", "--state", "/state-parent/$leaf")
     }
     docker build --target setup --tag my-wecom-chat-agent-setup:local $repository
     if ($LASTEXITCODE -ne 0) { throw "Could not build the state setup image." }

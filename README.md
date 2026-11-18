@@ -5,16 +5,21 @@
 ## 在新电脑上恢复完整工作台
 
 1. 安装 Git 和 Docker Desktop，启动 Docker Desktop 的 Linux 引擎。
-2. 登录有权访问本私有仓库的 GitHub 账号，下载源码，以及 [Releases](https://github.com/Harry-612/my-wecom-chat-agent/releases) 中的历史迁移 ZIP。最新数据包的文件名、SHA-256 和已知历史缺口见 [迁移清单](migration/latest.json)。
-3. 在项目根目录打开 PowerShell，运行以下命令，将 ZIP 路径替换为实际下载位置。
+2. 登录有权访问本私有仓库的 GitHub 账号，下载源码，以及 [Releases](https://github.com/Harry-612/my-wecom-chat-agent/releases) 中的历史迁移清单和全部分片。最新资产的文件名、SHA-256 和已知历史缺口见 [迁移清单](migration/latest.json)。已登录 GitHub CLI 时可一次下载：
 
    ```powershell
-   .\scripts\start-local.ps1 -StateDirectory "$HOME\wecom-local-state" -BackupArchive "$HOME\Downloads\history-20261118.zip"
+   gh release download portable-20261118 --repo Harry-612/my-wecom-chat-agent --pattern 'history-20261118.*' --dir "$HOME\Downloads"
+   ```
+
+3. 将 `history-20261118.manifest.json` 与全部 `history-20261118.zip.partNNN` 文件放在同一目录。在项目根目录打开 PowerShell，运行以下命令，将清单路径替换为实际下载位置。
+
+   ```powershell
+   .\scripts\start-local.ps1 -StateDirectory "$HOME\wecom-local-state" -BackupArchive "$HOME\Downloads\history-20261118.manifest.json"
    ```
 
 4. 打开 <http://127.0.0.1:18790/app>。新生成的管理员账号保存在状态目录的 `local-login.json`，数据、运营、开发账号保存在 `role-logins.json`。
 
-以后启动时使用相同的 `-StateDirectory`，省略 `-BackupArchive`。首次恢复会检查文件哈希、整理附件路径并生成新的本地密码。程序会拒绝覆盖已有数据目录。只需要空白开发环境时，对新的状态目录执行启动脚本即可自动初始化。
+以后启动时使用相同的 `-StateDirectory`，省略 `-BackupArchive`。首次恢复会检查分片与完整 ZIP 的哈希、整理附件路径并生成新的本地密码。setup 容器在 `/tmp` 临时合并 ZIP，需要为下载分片、临时 ZIP 和解压数据预留空间。程序会拒绝覆盖已有数据目录；旧版单个 ZIP 仍可直接传给 `-BackupArchive`。只需要空白开发环境时，对新的状态目录执行启动脚本即可自动初始化。
 
 让新电脑上的 AI 帮忙时，可以直接发送：
 

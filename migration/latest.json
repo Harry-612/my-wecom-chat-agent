@@ -2,9 +2,9 @@
   "repository": "Harry-612/my-wecom-chat-agent",
   "release_tag": "portable-20261118",
   "release_url": "https://github.com/Harry-612/my-wecom-chat-agent/releases/tag/portable-20261118",
-  "asset": "history-20261118.zip",
-  "sha256": "462d8fcec8d6868e51b70e9814df58621e9933e8551b57a523107da170db51e4",
-  "bytes": 1732356508,
+  "asset": "history-20261118.manifest.json",
+  "sha256": "3b8ee67c712b797c8c47f1c6096b9f0fb5f33af8e179511a1e5a85ec333e31dd",
+  "bytes": 3170,
   "snapshot_created_at": "2026-11-18T07:05:33.594200+00:00",
   "format": "wecom-local-state",
   "format_version": 1,
@@ -41,5 +41,98 @@
     ],
     "note": "Unmatched historical records and the damaged original ZIP are preserved as known gaps; no claim of full media recovery."
   },
-  "credentials": "External credentials excluded; new local account passwords generated on restore."
+  "credentials": "External credentials excluded; new local account passwords generated on restore.",
+  "assembled_archive": {
+    "name": "history-20261118.zip",
+    "size": 1732356508,
+    "sha256": "462d8fcec8d6868e51b70e9814df58621e9933e8551b57a523107da170db51e4"
+  },
+  "parts": [
+    {
+      "name": "history-20261118.zip.part001",
+      "size": 104857600,
+      "sha256": "010b82dc6ed8333bdf1efd6e82ab953d4113cb0973a28923096fa271746792a9"
+    },
+    {
+      "name": "history-20261118.zip.part002",
+      "size": 104857600,
+      "sha256": "95f33a785c0f4e9052d73bb8bd49076363b4c2130f040a91b17fb1350746b2b3"
+    },
+    {
+      "name": "history-20261118.zip.part003",
+      "size": 104857600,
+      "sha256": "d4552158232266f01f33ec5a7b619f86a2e5a71a9de07c6ff20e49679d7872f1"
+    },
+    {
+      "name": "history-20261118.zip.part004",
+      "size": 104857600,
+      "sha256": "352a6b6af0309afa4cfb28665830e3879607bd498cc9bff876d7d39c61b73173"
+    },
+    {
+      "name": "history-20261118.zip.part005",
+      "size": 104857600,
+      "sha256": "4a525455b21bebe964b6913abc0a77d0ce2dc808cb63401710d701c68492c0b6"
+    },
+    {
+      "name": "history-20261118.zip.part006",
+      "size": 104857600,
+      "sha256": "242e386c7e651eb82fadfe000b79239006cee21395418aa1a7049b81178ac4c7"
+    },
+    {
+      "name": "history-20261118.zip.part007",
+      "size": 104857600,
+      "sha256": "e8bea15d19f946154111e595c4014de6890b9be6d924117cc3334b1456b99793"
+    },
+    {
+      "name": "history-20261118.zip.part008",
+      "size": 104857600,
+      "sha256": "80424370d16d0b235f641591a5e5b9d5a59bf40affa76f92ae220ae70a6da35f"
+    },
+    {
+      "name": "history-20261118.zip.part009",
+      "size": 104857600,
+      "sha256": "c21433b33a63615dad8feb2279dc8dcbac59f39db39d0566df2fbdda98624eca"
+    },
+    {
+      "name": "history-20261118.zip.part010",
+      "size": 104857600,
+      "sha256": "5b8d1ad20b7612ea864a77f5aed6b2a617b36d8144116233149bf9ad9ecc2416"
+    },
+    {
+      "name": "history-20261118.zip.part011",
+      "size": 104857600,
+      "sha256": "5ecd93d7500eaa6c2ecb1369f47b4b36d0531c1128d190fd0d59a7654fe6d20f"
+    },
+    {
+      "name": "history-20261118.zip.part012",
+      "size": 104857600,
+      "sha256": "771ed7edb6b067958cf13ae21e3f3cf62d36c5e85553a64fd8fc5d14383d138e"
+    },
+    {
+      "name": "history-20261118.zip.part013",
+      "size": 104857600,
+      "sha256": "1e90bb5e45137e7df65d66fcbac64e981e29e7c59f549a63323f261a2fbfe075"
+    },
+    {
+      "name": "history-20261118.zip.part014",
+      "size": 104857600,
+      "sha256": "63548cc6229d9aaab7c163f5d41881d3be76f581198991546d4eb5ca67b6596d"
+    },
+    {
+      "name": "history-20261118.zip.part015",
+      "size": 104857600,
+      "sha256": "05245fcdb92924e9bd8e58062f49b7373b9fd93bd57a337402d7a5e7a956739d"
+    },
+    {
+      "name": "history-20261118.zip.part016",
+      "size": 104857600,
+      "sha256": "d1b232015d58cdeab611e81e8ec7027aaf8d5303492662904d3e9dc420c2e5b3"
+    },
+    {
+      "name": "history-20261118.zip.part017",
+      "size": 54634908,
+      "sha256": "4085b0a359d5cbc1a49036c4202bde6a303dbdd2827a08bf4308234ad6f99185"
+    }
+  ],
+  "download_pattern": "history-20261118.*"
 }
